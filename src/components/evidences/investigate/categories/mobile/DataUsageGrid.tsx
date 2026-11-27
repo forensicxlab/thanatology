@@ -5,6 +5,7 @@ import {
   GridRowParams,
   useGridApiRef,
 } from "@mui/x-data-grid-pro";
+import { FilteredBar, usePersistentDataGrid } from "../common/persistentGrid";
 import { Alert, Box, Chip, CircularProgress, Divider, Paper, Typography } from "@mui/material";
 import { getIosDataUsage } from "../../../../../dbutils/sqlite";
 import { IosDataUsageRow } from "../../../../../dbutils/types";
@@ -20,6 +21,13 @@ interface DataUsageGridProps {
 
 export default function DataUsageGrid({ evidenceId, partitionId }: DataUsageGridProps) {
   const apiRef = useGridApiRef();
+  const grid = usePersistentDataGrid({
+    evidenceId,
+    partitionId,
+    viewId: "mobile.datausage",
+    defaultSort: [{ field: "wwan_in", sort: "desc" }],
+    defaultPagination: { page: 0, pageSize: 50 },
+  });
   const { start, end } = useTimeFilter();
   const [selectedApp, setSelectedApp] = React.useState<string | null>(null);
   const [rows, setRows] = React.useState<IosDataUsageRow[]>([]);
@@ -108,6 +116,10 @@ export default function DataUsageGrid({ evidenceId, partitionId }: DataUsageGrid
     ],
     [],
   );
+  const layoutColumns = React.useMemo(
+    () => grid.layout.applyLayout(columns),
+    [columns, grid.layout.applyLayout],
+  );
 
   if (error) return <Alert severity="error">Failed to load network usage: {error}</Alert>;
   if (loading) {
@@ -165,20 +177,19 @@ export default function DataUsageGrid({ evidenceId, partitionId }: DataUsageGrid
 
       {/* Keep the table usable: the chart must not squeeze it to a single row. */}
       <Box sx={{ display: "flex", flexDirection: "column", flexGrow: 1, minHeight: 340 }}>
+      <FilteredBar active={grid.filtered} onClear={grid.clearFilters} />
       <DataGridPro
+        key={grid.layout.key}
         apiRef={apiRef}
+        {...grid.gridProps}
         rows={visibleRows}
-        columns={columns}
+        columns={layoutColumns}
         getRowId={(r) => r.id}
         density="compact"
         showToolbar
         disableRowSelectionOnClick
         pagination
         pageSizeOptions={[25, 50, 100, 250]}
-        initialState={{
-          pagination: { paginationModel: { pageSize: 50, page: 0 } },
-          sorting: { sortModel: [{ field: "wwan_in", sort: "desc" }] },
-        }}
         getDetailPanelContent={(params: GridRowParams<IosDataUsageRow>) => (
           <IosJsonDetailPanel jsonRaw={params.row.json} />
         )}

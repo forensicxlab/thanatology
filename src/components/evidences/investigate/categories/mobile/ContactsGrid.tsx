@@ -5,6 +5,7 @@ import {
   GridRowParams,
   useGridApiRef,
 } from "@mui/x-data-grid-pro";
+import { FilteredBar, usePersistentDataGrid } from "../common/persistentGrid";
 import { Alert, Box, CircularProgress, Tooltip, Typography } from "@mui/material";
 import { getIosContacts } from "../../../../../dbutils/sqlite";
 import { IosContactRow } from "../../../../../dbutils/types";
@@ -37,6 +38,13 @@ function truncatedCell(value: string) {
 
 export default function ContactsGrid({ evidenceId, partitionId }: ContactsGridProps) {
   const apiRef = useGridApiRef();
+  const grid = usePersistentDataGrid({
+    evidenceId,
+    partitionId,
+    viewId: "mobile.contacts",
+    defaultSort: [{ field: "display_name", sort: "asc" }],
+    defaultPagination: { page: 0, pageSize: 50 },
+  });
   const { start, end } = useTimeFilter();
   const [rows, setRows] = React.useState<ContactDisplayRow[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -103,6 +111,10 @@ export default function ContactsGrid({ evidenceId, partitionId }: ContactsGridPr
     ],
     [],
   );
+  const layoutColumns = React.useMemo(
+    () => grid.layout.applyLayout(columns),
+    [columns, grid.layout.applyLayout],
+  );
 
   if (error) {
     return <Alert severity="error">Failed to load contacts: {error}</Alert>;
@@ -133,20 +145,19 @@ export default function ContactsGrid({ evidenceId, partitionId }: ContactsGridPr
   return (
     <Box sx={{ display: "flex", flexDirection: "column", width: "100%", flexGrow: 1, minHeight: 0 }}>
       <TimeFilterBanner noun="contacts" timestampLabel="created or modified time" />
+      <FilteredBar active={grid.filtered} onClear={grid.clearFilters} />
       <DataGridPro
+        key={grid.layout.key}
         apiRef={apiRef}
+        {...grid.gridProps}
         rows={rows}
-        columns={columns}
+        columns={layoutColumns}
         getRowId={(r) => r.id}
         density="compact"
         showToolbar
         disableRowSelectionOnClick
         pagination
         pageSizeOptions={[25, 50, 100, 250]}
-        initialState={{
-          pagination: { paginationModel: { pageSize: 50, page: 0 } },
-          sorting: { sortModel: [{ field: "display_name", sort: "asc" }] },
-        }}
         getDetailPanelContent={(params: GridRowParams<ContactDisplayRow>) => (
           <IosJsonDetailPanel jsonRaw={params.row.json} />
         )}

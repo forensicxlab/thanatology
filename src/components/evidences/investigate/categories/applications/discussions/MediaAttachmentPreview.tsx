@@ -12,6 +12,8 @@ import AudioFileIcon from "@mui/icons-material/AudioFile";
 import BrokenImageIcon from "@mui/icons-material/BrokenImage";
 import MovieIcon from "@mui/icons-material/Movie";
 import PlaceIcon from "@mui/icons-material/Place";
+import LockIcon from "@mui/icons-material/Lock";
+import RecoveredAttachmentPreview from "./RecoveredAttachmentPreview";
 
 import { getMediaSourceUrl } from "../../../../common/mediaSource";
 import type { DiscussionAttachmentRow } from "../../../../../../dbutils/types";
@@ -69,7 +71,7 @@ async function loadAttachmentUrl(attachment: DiscussionAttachmentRow) {
   });
 }
 
-export default function MediaAttachmentPreview({
+function FilesystemAttachmentPreview({
   attachment,
 }: MediaAttachmentPreviewProps) {
   const [url, setUrl] = React.useState<string | null>(null);
@@ -85,10 +87,11 @@ export default function MediaAttachmentPreview({
     fallbackLabel(attachment);
   const sizeLabel = formatBytes(attachment.file_size);
   const previewUrl =
-    attachment.preview_mime && attachment.preview_base64
+    !attachment.reference_only && attachment.preview_mime && attachment.preview_base64
       ? `data:${attachment.preview_mime};base64,${attachment.preview_base64}`
       : null;
   const canLoadOriginal =
+    !attachment.reference_only &&
     attachment.fs_identifier != null &&
     ["image", "video", "audio", "sticker"].includes(attachment.kind);
 
@@ -122,7 +125,7 @@ export default function MediaAttachmentPreview({
       .finally(() => setLoading(false));
   };
 
-  if (url && (attachment.kind === "image" || attachment.kind === "sticker")) {
+  if (canLoadOriginal && url && (attachment.kind === "image" || attachment.kind === "sticker")) {
     return (
       <Tooltip title={attachment.absolute_path ?? label}>
         <Box
@@ -146,7 +149,7 @@ export default function MediaAttachmentPreview({
     );
   }
 
-  if (url && attachment.kind === "video") {
+  if (canLoadOriginal && url && attachment.kind === "video") {
     return (
       <Box
         component="video"
@@ -167,7 +170,7 @@ export default function MediaAttachmentPreview({
     );
   }
 
-  if (url && attachment.kind === "audio") {
+  if (canLoadOriginal && url && attachment.kind === "audio") {
     return (
       <Box
         component="audio"
@@ -221,7 +224,7 @@ export default function MediaAttachmentPreview({
           bgcolor: "background.default",
         }}
       >
-        {fallbackIcon(attachment.kind)}
+        {attachment.reference_only ? <LockIcon fontSize="small" /> : fallbackIcon(attachment.kind)}
         <Box sx={{ minWidth: 0 }}>
           <Typography variant="body2" noWrap>
             {label}
@@ -234,6 +237,7 @@ export default function MediaAttachmentPreview({
                 ? "Unresolved media reference"
                 : "Resolved media reference")}
           </Typography>
+          {attachment.reference_only && <Typography variant="caption" component="div" color="text.secondary">{attachment.asset_error ?? "Signal attachment · reference only"}</Typography>}
           {canLoadOriginal && loading ? (
             <CircularProgress size={14} sx={{ display: "block", mt: 0.75 }} />
           ) : null}
@@ -250,7 +254,7 @@ export default function MediaAttachmentPreview({
               Retry
             </Button>
           ) : null}
-          {failed ? (
+          {canLoadOriginal && failed ? (
             <Typography variant="caption" sx={{ color: "error.main" }}>
               Could not load local media
             </Typography>
@@ -259,4 +263,10 @@ export default function MediaAttachmentPreview({
       </Stack>
     </Tooltip>
   );
+}
+
+export default function MediaAttachmentPreview({ attachment }: MediaAttachmentPreviewProps) {
+  return attachment.asset_source
+    ? <RecoveredAttachmentPreview key={JSON.stringify(attachment.asset_source)} attachment={attachment} source={attachment.asset_source} />
+    : <FilesystemAttachmentPreview attachment={attachment} />;
 }

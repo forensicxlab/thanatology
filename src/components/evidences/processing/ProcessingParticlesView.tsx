@@ -388,6 +388,12 @@ const ProcessingParticlesView: React.FC<ProcessingParticlesViewProps> = ({
       setProgress(null);
       setParserActivity(null);
 
+      if (result.outcome === "recoveryStopped") {
+        setMainProgress("Recovery stopped. Existing analysis remains reviewable.");
+        onComplete?.();
+        return;
+      }
+
       if (result.outcome === "resetToNotProcessed") {
         setMainProgress(
           "No active processing task remained. Partial analysis was removed; preprocessing is required.",

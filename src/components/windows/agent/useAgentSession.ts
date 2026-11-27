@@ -1,12 +1,17 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { mergeInvestigationProgress, mergeWorkspaceSnapshot } from "./sessionSnapshots";
 import {
   AgentEvent,
   AgentFileMention,
   AgentTurnResponse,
   AgentWorkspaceSnapshot,
   PendingApproval,
+  CaseBrief,
+  InvestigationSnapshot,
+  ReviewStatus,
+  StepProposal,
 } from "./types";
 
 const MAX_ACTIVITY_EVENTS = 1_000;
@@ -77,14 +82,29 @@ export function useAgentSession(evidenceId: number) {
   const [initializing, setInitializing] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [approvalBusy, setApprovalBusy] = useState(false);
+  const [investigationBusy, setInvestigationBusy] = useState(false);
+  const [progressError, setProgressError] = useState<string | null>(null);
+  const lifecycle = useRef(0);
+  const refreshRequest = useRef(0);
+  const snapshotRequest = useRef(0);
+  const lastSnapshotRequest = useRef(0);
 
   const refresh = useCallback(async () => {
+    const request = ++refreshRequest.current;
+    const read = ++snapshotRequest.current;
+    const generation = lifecycle.current;
     const snapshot = await invoke<AgentWorkspaceSnapshot>("get_agent_session", {
       sessionId,
     });
-    setWorkspace(snapshot);
+    if (snapshot.session.session_id !== sessionId || snapshot.session.evidence_id !== evidenceId) {
+      throw new Error("The workspace response does not match this investigation.");
+    }
+    if (generation === lifecycle.current && request === refreshRequest.current && read >= lastSnapshotRequest.current) {
+      lastSnapshotRequest.current = read;
+      setWorkspace((current) => mergeWorkspaceSnapshot(current, snapshot));
+    }
     return snapshot;
-  }, [sessionId]);
+  }, [evidenceId, sessionId]);
 
   const applyEvent = useCallback(
     (event: AgentEvent) => {
@@ -108,9 +128,12 @@ export function useAgentSession(evidenceId: number) {
         );
       }
 
+      const terminal = event.type === "turn_completed" || event.type === "turn_cancelled" || event.type === "turn_failed";
+      if (event.type === "turn_started" || terminal) refreshRequest.current += 1;
       setWorkspace((current) => {
         if (!current) return current;
         if (event.type === "turn_started") {
+          if (current.session.active_turn_id && current.session.active_turn_id !== event.turn_id) return current;
           return {
             ...current,
             session: {
@@ -120,11 +143,8 @@ export function useAgentSession(evidenceId: number) {
             },
           };
         }
-        if (
-          event.type === "turn_completed" ||
-          event.type === "turn_cancelled" ||
-          event.type === "turn_failed"
-        ) {
+        if (terminal) {
+          if (current.session.active_turn_id && current.session.active_turn_id !== event.turn_id) return current;
           return {
             ...current,
             session: {
@@ -136,19 +156,33 @@ export function useAgentSession(evidenceId: number) {
         }
         return current;
       });
+      if (terminal) {
+        const generation = lifecycle.current;
+        void refresh().catch((reason) => {
+          if (generation === lifecycle.current) setError(errorMessage(reason));
+        });
+      }
     },
-    [evidenceId, sessionId],
+    [evidenceId, refresh, sessionId],
   );
 
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
+    lifecycle.current += 1;
+    refreshRequest.current += 1;
+    setWorkspace(null);
+    setEvents([]);
+    setPendingApproval(null);
+    setInitializing(true);
 
     void (async () => {
       try {
         unlisten = await listen<AgentEvent>("agent-event", ({ payload }) => {
           if (!disposed) applyEvent(payload);
         });
+        if (disposed) { unlisten(); return; }
+        const read = ++snapshotRequest.current;
         const snapshot = await invoke<AgentWorkspaceSnapshot>(
           "open_agent_session",
           {
@@ -159,6 +193,14 @@ export function useAgentSession(evidenceId: number) {
             },
           },
         );
+        if (disposed) return;
+        if (snapshot.session.session_id !== sessionId || snapshot.session.evidence_id !== evidenceId) {
+          throw new Error("The opened workspace does not match this investigation.");
+        }
+        if (read >= lastSnapshotRequest.current) {
+          lastSnapshotRequest.current = read;
+          setWorkspace((current) => mergeWorkspaceSnapshot(current, snapshot));
+        }
         const historicalEvents = await invoke<AgentEvent[]>(
           "list_agent_events",
           {
@@ -167,7 +209,6 @@ export function useAgentSession(evidenceId: number) {
           },
         );
         if (!disposed) {
-          setWorkspace(snapshot);
           setEvents((current) => mergeEvents(current, historicalEvents));
           setError(null);
         }
@@ -180,9 +221,38 @@ export function useAgentSession(evidenceId: number) {
 
     return () => {
       disposed = true;
+      lifecycle.current += 1;
+      refreshRequest.current += 1;
       unlisten?.();
     };
   }, [applyEvent, evidenceId, sessionId]);
+
+  const running = workspace?.session.status === "running";
+  useEffect(() => {
+    if (!running) { setProgressError(null); return; }
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const readProgress = async () => {
+      const read = ++snapshotRequest.current;
+      try {
+        const snapshot = await invoke<InvestigationSnapshot>("get_agent_progress", { sessionId });
+        if (!active) return;
+        if (snapshot.session_id !== sessionId) throw new Error("The progress response belongs to another investigation.");
+        if (read >= lastSnapshotRequest.current) {
+          lastSnapshotRequest.current = read;
+          setWorkspace((current) => mergeInvestigationProgress(current, snapshot));
+        }
+        setProgressError(null);
+      } catch (reason) {
+        if (active) setProgressError(`Could not refresh investigation progress: ${errorMessage(reason)}`);
+      } finally {
+        // Schedule only after completion: slow reads cannot overlap or pile up.
+        if (active) timer = setTimeout(() => void readProgress(), 1_000);
+      }
+    };
+    void readProgress();
+    return () => { active = false; if (timer) clearTimeout(timer); };
+  }, [running, sessionId]);
 
   const submit = useCallback(
     async (instruction: string): Promise<boolean> => {
@@ -193,6 +263,7 @@ export function useAgentSession(evidenceId: number) {
 
       const turnId = `turn-${globalThis.crypto.randomUUID()}`;
       const optimisticId = -Date.now();
+      refreshRequest.current += 1;
       setError(null);
       setWorkspace((current) =>
         current
@@ -299,6 +370,39 @@ export function useAgentSession(evidenceId: number) {
     [pendingApproval, sessionId],
   );
 
+  const changeInvestigation = useCallback(
+    async (command: string, parameters: Record<string, unknown>): Promise<boolean> => {
+      setInvestigationBusy(true);
+      setError(null);
+      try {
+        await invoke<InvestigationSnapshot>(command, { sessionId, ...parameters });
+        await refresh();
+        return true;
+      } catch (reason) {
+        setError(errorMessage(reason));
+        // An export error may leave a durable, blocked checkpoint; display it.
+        try { await refresh(); } catch { /* Keep the original actionable error. */ }
+        return false;
+      } finally {
+        setInvestigationBusy(false);
+      }
+    },
+    [refresh, sessionId],
+  );
+  const prepareCase = useCallback((brief: CaseBrief) =>
+    changeInvestigation("prepare_agent_case", { brief }), [changeInvestigation]);
+  const proposeSteps = useCallback((proposals: StepProposal[]) =>
+    changeInvestigation("propose_agent_steps", { proposals }), [changeInvestigation]);
+  const reviewFinding = useCallback((findingId: string, review: ReviewStatus, rationale: string) =>
+    changeInvestigation("review_agent_finding", { findingId, review, rationale }), [changeInvestigation]);
+  const decideStep = useCallback(async (stepId: string, decision: "approve" | "reject", rationale: string) => {
+    const saved = await changeInvestigation("decide_agent_step", { stepId, decision, rationale });
+    if (saved && decision === "approve") {
+      return submit(`Execute the investigator-approved step ${stepId} within its recorded scope and return an observation checkpoint.`);
+    }
+    return saved;
+  }, [changeInvestigation, submit]);
+
   const searchFiles = useCallback(
     async (query: string): Promise<AgentFileMention[]> => {
       if (!query.trim() || !workspace) return [];
@@ -311,6 +415,7 @@ export function useAgentSession(evidenceId: number) {
   );
 
   const lastReportPath = useMemo(() => {
+    if (workspace?.session.investigation?.report_path) return workspace.session.investigation.report_path;
     for (let index = events.length - 1; index >= 0; index -= 1) {
       const event = events[index];
       if (event.type === "report_updated" && event.export_path) {
@@ -318,18 +423,24 @@ export function useAgentSession(evidenceId: number) {
       }
     }
     return null;
-  }, [events]);
+  }, [events, workspace?.session.investigation?.report_path]);
 
-  const clearError = useCallback(() => setError(null), []);
+  const clearError = useCallback(() => { setError(null); setProgressError(null); }, []);
 
   return {
     workspace,
+    refresh,
     events,
     pendingApproval,
     approvalBusy,
+    investigationBusy,
+    prepareCase,
+    proposeSteps,
+    reviewFinding,
+    decideStep,
     initializing,
-    error,
-    isRunning: workspace?.session.status === "running",
+    error: error ?? progressError,
+    isRunning: running,
     lastReportPath,
     clearError,
     submit,

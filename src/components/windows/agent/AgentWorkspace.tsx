@@ -38,6 +38,7 @@ import {
   WindowTitlebar,
 } from "../shared/WindowTitlebar";
 import { useAgentSession } from "./useAgentSession";
+import { InvestigationPanel } from "./InvestigationPanel";
 import {
   AgentEvent,
   AgentFileMention,
@@ -100,7 +101,7 @@ function eventText(event: AgentEvent): string {
     case "tool_call":
       return `▶ ${event.tool_name}: ${event.arguments}`;
     case "tool_result":
-      return `✓ ${event.tool_name}: ${event.result}`;
+      return `Result · ${event.tool_name}: ${event.result}`;
     case "approval_requested":
       return `Approval requested: ${event.prompt}`;
     case "approval_resolved":
@@ -147,7 +148,6 @@ function eventColor(event: AgentEvent): string {
     return "warning.main";
   }
   if (
-    event.type === "tool_result" ||
     event.type === "turn_completed" ||
     (event.type === "approval_resolved" && event.approved) ||
     (event.type === "specialist" && event.update.status === "finished")
@@ -647,9 +647,15 @@ export default function AgentWorkspace({
 }) {
   const {
     workspace,
+    refresh,
     events,
     pendingApproval,
     approvalBusy,
+    investigationBusy,
+    prepareCase,
+    proposeSteps,
+    reviewFinding,
+    decideStep,
     initializing,
     error,
     isRunning,
@@ -662,6 +668,7 @@ export default function AgentWorkspace({
     searchFiles,
   } = useAgentSession(evidenceId);
   const [instruction, setInstruction] = useState("");
+  const [mainTab, setMainTab] = useState<"investigation" | "conversation">("investigation");
   const [contextFiles, setContextFiles] = useState<AgentFileMention[]>([]);
   const [mentionToken, setMentionToken] = useState<MentionToken | null>(null);
   const [mentionResults, setMentionResults] = useState<AgentFileMention[]>([]);
@@ -817,12 +824,13 @@ export default function AgentWorkspace({
     );
   }
 
-  const status = pendingApproval
+  const awaitingStep = workspace.session.investigation.steps.some((step) => step.state === "pending_approval");
+  const status = pendingApproval || awaitingStep
     ? "APPROVAL REQUIRED"
     : isRunning
       ? "THINKING"
       : "IDLE";
-  const statusColor = pendingApproval
+  const statusColor = pendingApproval || awaitingStep
     ? "error"
     : isRunning
       ? "warning"
@@ -865,11 +873,28 @@ export default function AgentWorkspace({
           pb: 0,
         }}
       >
-        <ConversationPane
-          messages={workspace.session.messages}
-          running={isRunning}
-          onClear={() => setClearConfirmation(true)}
-        />
+        <Box sx={{ minHeight: 0, minWidth: 0, display: "grid", gridTemplateRows: "36px minmax(0, 1fr)" }}>
+          <Tabs value={mainTab} onChange={(_event, value: "investigation" | "conversation") => setMainTab(value)}
+            sx={{ minHeight: 36, "& .MuiTab-root": { minHeight: 36, py: 0, fontSize: "0.7rem" } }}>
+            <Tab value="investigation" label="Investigation" />
+            <Tab value="conversation" label="Conversation" />
+          </Tabs>
+          {mainTab === "investigation" ? <InvestigationPanel
+            snapshot={workspace.session.investigation}
+            onRefresh={refresh}
+            template={workspace.session.case_template}
+            busy={isRunning || investigationBusy}
+            onPrepare={prepareCase}
+            onDecide={decideStep}
+            onReview={reviewFinding}
+            onPropose={proposeSteps}
+            onRun={submit}
+          /> : <ConversationPane
+            messages={workspace.session.messages}
+            running={isRunning}
+            onClear={() => setClearConfirmation(true)}
+          />}
+        </Box>
         <ActivityPane events={events} />
       </Box>
 
@@ -982,7 +1007,7 @@ export default function AgentWorkspace({
             disabled={isRunning}
             onChange={handleInstructionChange}
             onKeyDown={handleComposerKeyDown}
-            helperText="Enter to investigate · Shift+Enter for a new line · @ to reference an indexed file"
+            helperText="Enter to submit · Each investigative step requires approval · @ to reference an indexed file"
             slotProps={{
               htmlInput: {
                 spellCheck: true,

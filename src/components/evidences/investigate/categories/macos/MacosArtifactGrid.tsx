@@ -6,7 +6,6 @@ import {
   GRID_DETAIL_PANEL_TOGGLE_FIELD,
   GridActionsCellItem,
   GridColDef,
-  GridPaginationModel,
   GridRowParams,
   GridSortModel,
 } from "@mui/x-data-grid-pro";
@@ -29,12 +28,21 @@ import type {
 } from "../../../../../dbutils/types";
 import { useTimeFilter } from "../../../../../store/timeFilterStore";
 import TimeFilterBanner, { type TimeFilterMode } from "../../TimeFilterBanner";
+import { usePersistedViewState } from "../../../../../store/viewStateStore";
+import {
+  FilteredChip,
+  sanitizeSortModel,
+  useGridViewIds,
+  usePersistedPagination,
+  usePersistentColumns,
+} from "../common/persistentGrid";
 import {
   IosJsonDetailPanel,
   renderTimestampCell,
 } from "../mobile/common";
 
 const PAGE_SIZE_OPTIONS = [25, 50, 100, 250];
+const sanitizeText = (stored: unknown) => (typeof stored === "string" ? stored : undefined);
 
 export interface MacosArtifactGridLabels {
   primary: string;
@@ -257,22 +265,40 @@ export default function MacosArtifactGrid({
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [openError, setOpenError] = React.useState<string | null>(null);
-  const [search, setSearch] = React.useState("");
-  const [querySearch, setQuerySearch] = React.useState("");
-  const [paginationModel, setPaginationModel] =
-    React.useState<GridPaginationModel>({ page: 0, pageSize: 50 });
-  const [sortModel, setSortModel] = React.useState<GridSortModel>([
-    { field: defaultSortField, sort: defaultSortDirection },
-  ]);
+  // One pane can show several panels (Network configuration), so the panel
+  // separates their remembered state and layouts.
+  const ids = useGridViewIds("macos", "macos", panel);
+  const viewScope = React.useMemo(
+    () => ({ evidenceId, partitionId, viewId: ids.stateId }),
+    [evidenceId, ids.stateId, partitionId],
+  );
+  const layout = usePersistentColumns(ids.layoutId);
+  const [search, setSearch] = usePersistedViewState(viewScope, "search", "", sanitizeText);
+  const [querySearch, setQuerySearch] = React.useState(() => search.trim());
+  const [paginationModel, setPaginationModel] = usePersistedPagination(viewScope, {
+    page: 0,
+    pageSize: 50,
+  });
+  const [sortModel, setSortModel] = usePersistedViewState<GridSortModel>(
+    viewScope,
+    "sortModel",
+    [{ field: defaultSortField, sort: defaultSortDirection }],
+    sanitizeSortModel,
+  );
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => setQuerySearch(search.trim()), 250);
     return () => window.clearTimeout(timer);
   }, [search]);
 
+  // A new search or time window restarts paging; a remount keeps the page.
+  const pagingScopeKey = JSON.stringify([category, panel, querySearch, tag, start, end]);
+  const previousPagingScopeKey = React.useRef(pagingScopeKey);
   React.useEffect(() => {
-    setPaginationModel((current) => ({ ...current, page: 0 }));
-  }, [category, evidenceId, panel, partitionId, querySearch, tag, start, end]);
+    if (previousPagingScopeKey.current === pagingScopeKey) return;
+    previousPagingScopeKey.current = pagingScopeKey;
+    setPaginationModel({ page: 0, pageSize: paginationModel.pageSize });
+  }, [pagingScopeKey, paginationModel.pageSize, setPaginationModel]);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -323,9 +349,13 @@ export default function MacosArtifactGrid({
     tag,
   ]);
 
-  const columns = React.useMemo(
+  const baseColumns = React.useMemo(
     () => buildColumns(labels, evidenceId, partitionId, setOpenError),
     [evidenceId, labels, partitionId],
+  );
+  const columns = React.useMemo(
+    () => layout.applyLayout(baseColumns),
+    [baseColumns, layout.applyLayout],
   );
 
   return (
@@ -369,6 +399,14 @@ export default function MacosArtifactGrid({
         <Chip size="small" label={tag} />
         <Chip size="small" variant="outlined" label={`Partition ${partitionId}`} />
         <Box sx={{ flex: 1 }} />
+        <FilteredChip
+          active={search.trim() !== ""}
+          onClear={() => {
+            setSearch("");
+            setQuerySearch("");
+            setPaginationModel({ page: 0, pageSize: paginationModel.pageSize });
+          }}
+        />
         <TextField
           size="small"
           value={search}
@@ -389,6 +427,8 @@ export default function MacosArtifactGrid({
       </Stack>
       <Box sx={{ flex: 1, minHeight: 0 }}>
         <DataGridPro
+          key={layout.key}
+          {...layout.gridProps}
           rows={rows}
           columns={columns}
           getRowId={(row) => row.id}
@@ -405,7 +445,7 @@ export default function MacosArtifactGrid({
           sortModel={sortModel}
           onSortModelChange={(model) => {
             setSortModel(model);
-            setPaginationModel((current) => ({ ...current, page: 0 }));
+            setPaginationModel({ page: 0, pageSize: paginationModel.pageSize });
           }}
           disableColumnFilter
           disableRowSelectionOnClick
@@ -417,7 +457,9 @@ export default function MacosArtifactGrid({
             <IosJsonDetailPanel jsonRaw={params.row.json} />
           )}
           getDetailPanelHeight={() => 420}
+          slotProps={layout.slotProps}
           slots={{
+            ...layout.slots,
             noRowsOverlay: () => (
               <Stack
                 sx={{ height: "100%", alignItems: "center", justifyContent: "center" }}

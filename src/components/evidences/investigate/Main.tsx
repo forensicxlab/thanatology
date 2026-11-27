@@ -1,3 +1,5 @@
+import CoverageStatus from "../CoverageStatus";
+import EncryptedImageGate from "../EncryptedImageGate";
 import React, { useState, useEffect } from "react";
 import { Evidence } from "../../../dbutils/types";
 import Tabs from "@mui/material/Tabs";
@@ -22,6 +24,7 @@ import {
   Home,
   Hub,
   List,
+  LocalOffer,
   PermMedia,
   Settings,
   Timeline,
@@ -41,6 +44,7 @@ import Applications from "./categories/applications/Applications";
 import MediaTab from "./categories/media/MediaTab";
 import FilesExplorer from "./categories/files/FilesExplorer";
 import AiArtifacts from "./categories/ai_analysis/AiArtifacts";
+import TaggedItems from "./categories/tags/TaggedItems";
 import SpatiotemporalLaunchPanel from "./SpatiotemporalLaunchPanel";
 import TimeScopeControl from "./TimeScopeControl";
 import Alert from "@mui/material/Alert";
@@ -51,6 +55,11 @@ import {
 import { useEvidenceStore } from "../../../store/evidenceStore";
 import { useTimeFilterStore } from "../../../store/timeFilterStore";
 import { useMainSpatiotemporalTimeSync } from "../../../spatiotemporal/useMainSpatiotemporalTimeSync";
+import {
+  SCOPE_EXPANSION_STORAGE_KEY,
+  readLastLocation,
+  writeLastLocation,
+} from "../../../store/viewStateStore";
 
 interface TabPanelProps {
   children?: React.ReactNode;
@@ -59,8 +68,22 @@ interface TabPanelProps {
 }
 
 const INVESTIGATION_LAYOUT_OFFSET = 84;
-const SCOPE_EXPANSION_STORAGE_KEY =
-  "thanatology:investigation-scope-expanded:v1";
+
+/** Tab identities in display order; the last tab is remembered by name. */
+const TAB_KEYS = [
+  "summary",
+  "files",
+  "system",
+  "network",
+  "users",
+  "multimedia",
+  "applications",
+  "time-location",
+  "explore",
+  "ai-analysis",
+  "tags",
+] as const;
+const FILES_TAB = TAB_KEYS.indexOf("files");
 
 function restoreScopeExpanded(): boolean {
   try {
@@ -122,7 +145,11 @@ function a11yProps(index: number) {
 
 const InvestigateLinux: React.FC = () => {
   const { id: evidence_id } = useParams<{ id: string }>();
-  const [value, setValue] = React.useState(0);
+  // Reopening an evidence returns to its last tab and partition.
+  const [lastLocation] = useState(() => readLastLocation(Number(evidence_id)));
+  const [value, setValue] = React.useState(() =>
+    Math.max(0, TAB_KEYS.indexOf(lastLocation.tab as (typeof TAB_KEYS)[number])),
+  );
   const [selectedPartition, setSelectedPartition] = useState<number | null>(
     null,
   );
@@ -153,9 +180,11 @@ const InvestigateLinux: React.FC = () => {
 
   const handleChange = (_event: React.SyntheticEvent, newValue: number) => {
     setValue(newValue);
+    if (evidence) writeLastLocation(evidence.id, { tab: TAB_KEYS[newValue] });
   };
 
   const handlePartitionChanged = (newId: number | null) => {
+    if (evidence) writeLastLocation(evidence.id, { partitionId: newId ?? undefined });
     if (evidence) initTimeScope(evidence.id, newId);
     setSelectedPartition(newId);
     setFileReveal(null);
@@ -163,8 +192,9 @@ const InvestigateLinux: React.FC = () => {
 
   const handleRevealFile = React.useCallback((fileId: number) => {
     setFileReveal({ fileId, requestId: Date.now() });
-    setValue(1);
-  }, []);
+    setValue(FILES_TAB);
+    writeLastLocation(Number(evidence_id), { tab: "files" });
+  }, [evidence_id]);
 
   const toggleScopeExpanded = React.useCallback(() => {
     setScopeExpanded((expanded) => {
@@ -330,6 +360,7 @@ const InvestigateLinux: React.FC = () => {
   }
 
   return (
+    <EncryptedImageGate evidenceId={evidence.id} sourceKey={evidence.path}>
     <Box
       sx={{
         height: `calc(100vh - ${INVESTIGATION_LAYOUT_OFFSET}px)`,
@@ -460,6 +491,7 @@ const InvestigateLinux: React.FC = () => {
           </Stack>
           <PartitionSelection
             evidenceId={evidence.id}
+            initialPartitionId={lastLocation.partitionId}
             onPartitionChange={handlePartitionChanged}
           />
         </Stack>
@@ -508,6 +540,7 @@ const InvestigateLinux: React.FC = () => {
             AI-derived results will continue to appear.
           </Alert>
         )}
+        <CoverageStatus evidenceId={evidence.id} partitionId={selectedPartition ?? undefined} status={evidence.status} />
         {selectedPartition !== null ? (
           <>
             <Tabs
@@ -598,6 +631,13 @@ const InvestigateLinux: React.FC = () => {
                 iconPosition="start"
                 label="AI Analysis"
                 {...a11yProps(9)}
+                sx={compactTabSx}
+              />
+              <Tab
+                icon={<LocalOffer />}
+                iconPosition="start"
+                label="Tags"
+                {...a11yProps(10)}
                 sx={compactTabSx}
               />
             </Tabs>
@@ -693,6 +733,16 @@ const InvestigateLinux: React.FC = () => {
                   partitionId={selectedPartition}
                 />
               </TabPanel>
+              <TabPanel value={value} index={10}>
+                <Box sx={{ flexGrow: 1, minHeight: 0 }}>
+                  <TaggedItems
+                    key={`${evidence.id}:${selectedPartition}`}
+                    evidenceId={evidence.id}
+                    partitionId={selectedPartition}
+                    onRevealFile={handleRevealFile}
+                  />
+                </Box>
+              </TabPanel>
             </Box>
           </>
         ) : (
@@ -713,6 +763,7 @@ const InvestigateLinux: React.FC = () => {
         )}
       </Box>
     </Box>
+    </EncryptedImageGate>
   );
 };
 

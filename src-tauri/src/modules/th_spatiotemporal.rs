@@ -901,6 +901,7 @@ async fn open_workspace_window(
     key: SessionKey,
     role: SpatiotemporalRole,
 ) -> Result<String, String> {
+    let _update_work = crate::modules::th_updater::begin_work(app, "Opening a workspace")?;
     let label = spatiotemporal_window_label(role, key.evidence_id, key.partition_id);
     if let Some(window) = app.get_webview_window(&label) {
         focus_existing(window)?;

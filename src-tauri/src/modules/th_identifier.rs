@@ -22,15 +22,18 @@ pub async fn identify_file_types<T: Filesystem>(
     partition_id: i64,
     app: &AppHandle,
     pool: Pool<Sqlite>,
-) where
+    cancel_token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<(), String>
+where
     T::DirectoryType: DirectoryCommon,
 {
     let (tx, mut rx) = mpsc::channel::<exhume_indexer::IndexerEvent>(100);
     let app_clone = app.clone();
 
     // Spawn a task to listen for progress events from the headless indexer
-    tokio::spawn(async move {
+    let monitor = tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
+            #[allow(unreachable_patterns)]
             match event.event_type {
                 exhume_indexer::IndexerEventType::Info
                 | exhume_indexer::IndexerEventType::Warning => emit_progress_event(
@@ -74,16 +77,38 @@ pub async fn identify_file_types<T: Filesystem>(
                     event.message,
                     &app_clone,
                 ),
+                _ => emit_progress_event(
+                    &event.evidence_id,
+                    ProgressMessageLevel::Module,
+                    ProgressMessageType::Info,
+                    format!("[WARNING] {}", event.message),
+                    &app_clone,
+                ),
             };
         }
     });
 
-    exhume_indexer::identification::identify_file_types(
-        fs,
+    let operation_cancel = cancel_token.clone();
+    let result = crate::modules::th_index::run_analysis_phase(
+        &pool,
         evidence_id,
         partition_id,
-        &pool,
-        Some(tx),
+        exhume_indexer::report::IndexPhase::FileSignature,
+        tx,
+        cancel_token,
+        |sender| async {
+            exhume_indexer::identification::identify_file_types_with_cancellation(
+                fs,
+                evidence_id,
+                partition_id,
+                &pool,
+                Some(sender),
+                operation_cancel.clone(),
+            )
+            .await;
+        },
     )
     .await;
+    let _ = monitor.await;
+    result
 }

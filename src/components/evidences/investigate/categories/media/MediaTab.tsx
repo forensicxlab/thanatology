@@ -1,8 +1,13 @@
-import React, { useEffect, useState } from "react";
-import { Box, Tab, Tabs } from "@mui/material";
+import React, { useEffect, useMemo, useState } from "react";
+import { Box, CircularProgress, Tab, Tabs } from "@mui/material";
 import Media from "./Media";
 import PhotosLibrary from "../mobile/PhotosLibrary";
 import { hasIosPhotoLibraryArtifacts } from "../../../../../dbutils/sqlite";
+import { usePersistedViewState } from "../../../../../store/viewStateStore";
+
+type MediaFace = "files" | "library";
+const sanitizeFace = (stored: unknown): MediaFace | undefined =>
+  stored === "files" || stored === "library" ? stored : undefined;
 
 interface MediaTabProps {
   evidenceId: number;
@@ -18,19 +23,25 @@ interface MediaTabProps {
  */
 const MediaTab: React.FC<MediaTabProps> = ({ evidenceId, partitionId }) => {
   const scopeKey = `${evidenceId}:${partitionId}`;
-  const [tab, setTab] = useState<"files" | "library">("files");
+  const viewScope = useMemo(
+    () => ({ evidenceId, partitionId, viewId: "media" }),
+    [evidenceId, partitionId],
+  );
+  // A remembered "library" waits for availability, then falls back to "files"
+  // when this partition has no Photos library.
+  const [tab, setTab] = usePersistedViewState<MediaFace>(viewScope, "face", "files", sanitizeFace);
   const [libraryAvailability, setLibraryAvailability] = useState<{
     scopeKey: string;
     available: boolean;
   } | null>(null);
-  const hasLibrary =
-    libraryAvailability?.scopeKey === scopeKey && libraryAvailability.available;
-  const activeTab = tab === "library" && !hasLibrary ? "files" : tab;
+  const availabilityKnown = libraryAvailability?.scopeKey === scopeKey;
+  const hasLibrary = availabilityKnown && libraryAvailability.available;
+  const waitingForLibrary = tab === "library" && !availabilityKnown;
+  const activeTab = tab === "library" && availabilityKnown && !hasLibrary ? "files" : tab;
 
   useEffect(() => {
     let active = true;
 
-    setTab("files");
     setLibraryAvailability(null);
     hasIosPhotoLibraryArtifacts(evidenceId, partitionId)
       .then((available) => {
@@ -52,7 +63,7 @@ const MediaTab: React.FC<MediaTabProps> = ({ evidenceId, partitionId }) => {
   return (
     <Box sx={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
       <Tabs
-        value={activeTab}
+        value={activeTab === "library" && !hasLibrary ? false : activeTab}
         onChange={(_, value: "files" | "library") => setTab(value)}
         sx={{ borderBottom: 1, borderColor: "divider", flexShrink: 0 }}
       >
@@ -61,7 +72,11 @@ const MediaTab: React.FC<MediaTabProps> = ({ evidenceId, partitionId }) => {
       </Tabs>
 
       <Box sx={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", pt: 1 }}>
-        {activeTab === "library" ? (
+        {waitingForLibrary ? (
+          <Box sx={{ display: "flex", justifyContent: "center", p: 3 }}>
+            <CircularProgress size={20} />
+          </Box>
+        ) : activeTab === "library" ? (
           <PhotosLibrary evidenceId={evidenceId} partitionId={partitionId} />
         ) : (
           <Media evidenceId={evidenceId} partitionId={partitionId} />

@@ -1,4 +1,9 @@
 import type Database from "@tauri-apps/plugin-sql";
+import type { GridFilterModel, GridSortModel } from "@mui/x-data-grid-pro";
+import {
+  CHAT_MESSAGE_KIND as CHAT_KIND, CHAT_EVENT_KIND, CHAT_ITEM_KINDS,
+  CHAT_CONVERSATION_KEY, CHAT_TS, CHAT_PROJECTION, discussionTableQuery,
+} from "./discussionQuery";
 import { invoke } from "@tauri-apps/api/core";
 import {
   MBRPartitionEntry,
@@ -49,6 +54,7 @@ import type {
   IosActivityEventRow,
 } from "./types";
 import { closeEvidenceDb, getEvidenceDb, getMainDb } from "./db";
+import { purgeEvidenceViews } from "../store/viewStateStore";
 import { useTimeFilterStore } from "../store/timeFilterStore";
 import type { FileTimeField } from "../store/timeFilterStore";
 // import { CLASS_FLEX_CENTER } from "yet-another-react-lightbox";
@@ -161,6 +167,11 @@ export async function deleteCase(
     db = await getMainDb();
   }
 
+  const caseEvidence = await db.select<Array<{ id: number }>>(
+    "SELECT id FROM evidence WHERE case_id = $1",
+    [caseId],
+  );
+
   // Begin a transaction to ensure atomicity.
   await db.execute("BEGIN TRANSACTION");
 
@@ -189,6 +200,7 @@ export async function deleteCase(
 
     // Commit the transaction if all queries were successful.
     await db.execute("COMMIT");
+    caseEvidence.forEach((row) => purgeEvidenceViews(Number(row.id)));
   } catch (error) {
     // Roll back if any error occurs.
     await db.execute("ROLLBACK");
@@ -204,6 +216,11 @@ export async function deleteCases(caseIds: number[]): Promise<void> {
 
   // Generate placeholders for parameterized queries ($1, $2, ..., $n).
   const placeholders = caseIds.map((_, index) => `$${index + 1}`).join(", ");
+
+  const caseEvidence = await db.select<Array<{ id: number }>>(
+    `SELECT id FROM evidence WHERE case_id IN (${placeholders})`,
+    caseIds,
+  );
 
   // Begin transaction.
   await db.execute("BEGIN TRANSACTION");
@@ -246,6 +263,7 @@ export async function deleteCases(caseIds: number[]): Promise<void> {
 
     // Commit the transaction if all queries were successful.
     await db.execute("COMMIT");
+    caseEvidence.forEach((row) => purgeEvidenceViews(Number(row.id)));
   } catch (error) {
     // Roll back the transaction if any error occurs.
     await db.execute("ROLLBACK");
@@ -579,7 +597,7 @@ export async function getEvidencesStatus(
     db = await getMainDb();
   }
   const evidences: Evidence[] = await db.select(
-    "SELECT * FROM evidence WHERE status >= 1",
+    "SELECT * FROM evidence WHERE status <> 0",
   );
   return evidences;
 }
@@ -3458,17 +3476,6 @@ export async function getIosDataUsage(
 /* Canonical chat envelope (chat.v1) — app-agnostic                    */
 /* ------------------------------------------------------------------ */
 
-/** Every chat parser emits this canonical `chat.v1` message kind. */
-const CHAT_KIND = "mobile.communication.message";
-/**
- * A parser guarantees `conversation.id` is unique inside its own store, but it
- * cannot know about other apps — Android SMS thread 3 and WhatsApp chat 3 are
- * unrelated. Global thread identity is therefore composed here as
- * `parser:conversation.id`, so browsing every app at once never merges threads.
- */
-const CHAT_CONVERSATION_KEY = `(ao.parser || ':' || COALESCE(NULLIF(json_extract(ao.json,'$.conversation.id'),''), 'unknown'))`;
-const CHAT_TS = `CAST(json_extract(ao.json,'$.timestamps.message.unix_ms') AS INTEGER)`;
-
 export interface ChatQueryScope {
   /** Optional exact parser facet, retained for callers that need it. */
   parser?: string;
@@ -3550,6 +3557,9 @@ export async function getChatConversations(
         WHERE attachment_ref.evidence_id = ao.evidence_id
           AND attachment_ref.partition_id = ao.partition_id
           AND attachment_ref.parser = ao.parser
+          AND EXISTS (SELECT 1 FROM artifact_objects attachment_owner
+                      WHERE attachment_owner.id = attachment_ref.artifact_object_id
+                        AND attachment_owner.artifact_id = ao.artifact_id)
           AND attachment_ref.message_rowid =
               CAST(json_extract(ao.json,'$.source.rowid') AS INTEGER)
       )`
@@ -3561,22 +3571,25 @@ export async function getChatConversations(
       ${CHAT_CONVERSATION_KEY} AS id,
       COALESCE(
         MAX(NULLIF(json_extract(ao.json,'$.conversation.display_name'), '')),
+        MAX(NULLIF(json_extract(ao.json,'$.chat.name'), '')),
         MAX(NULLIF(json_extract(ao.json,'$.conversation.participants[0].display_name'), '')),
         MAX(NULLIF(json_extract(ao.json,'$.conversation.participants[0].id'), '')),
         MAX(NULLIF(json_extract(ao.json,'$.sender.display_name'), '')),
         MAX(NULLIF(json_extract(ao.json,'$.sender.id'), '')),
         ${CHAT_CONVERSATION_KEY}
       ) AS title,
-      MAX(NULLIF(json_extract(ao.json,'$.conversation.id'), '')) AS chat_jid,
-      MIN(json_extract(ao.json,'$.app.label')) AS subtitle,
+      MAX(COALESCE(NULLIF(json_extract(ao.json,'$.conversation.id'), ''), json_extract(ao.json,'$.chat.id'))) AS chat_jid,
+      MIN(COALESCE(json_extract(ao.json,'$.app.label'), CASE WHEN json_type(ao.json,'$.app')='text' THEN json_extract(ao.json,'$.app') END)) AS subtitle,
       MIN(json_extract(ao.json,'$.source.path')) AS source_path,
-      COUNT(*) AS message_count,
-      SUM(CASE WHEN ${inWindow} THEN 1 ELSE 0 END) AS in_window_count,
+      SUM(CASE WHEN ao.kind='${CHAT_KIND}' THEN 1 ELSE 0 END) AS message_count,
+      SUM(CASE WHEN ao.kind='${CHAT_EVENT_KIND}' THEN 1 ELSE 0 END) AS event_count,
+      SUM(CASE WHEN ao.kind='${CHAT_KIND}' AND ${inWindow} THEN 1 ELSE 0 END) AS in_window_count,
+      SUM(CASE WHEN ao.kind='${CHAT_EVENT_KIND}' AND ${inWindow} THEN 1 ELSE 0 END) AS in_window_event_count,
       SUM(CASE WHEN json_extract(ao.json,'$.direction') = 'incoming' THEN 1 ELSE 0 END) AS incoming_count,
       SUM(CASE WHEN json_extract(ao.json,'$.direction') = 'outgoing' THEN 1 ELSE 0 END) AS outgoing_count,
       SUM(CASE
-        WHEN CAST(json_extract(ao.json,'$.has_attachments') AS INTEGER) = 1
-          OR ${attachmentExists}
+        WHEN ao.kind='${CHAT_KIND}' AND (CAST(json_extract(ao.json,'$.has_attachments') AS INTEGER) = 1
+          OR ${attachmentExists})
         THEN 1 ELSE 0 END
       ) AS media_count,
       MIN(${CHAT_TS}) AS first_timestamp_ms,
@@ -3584,7 +3597,7 @@ export async function getChatConversations(
     FROM artifact_objects ao
     WHERE ao.evidence_id = $1
       AND ao.partition_id = $2
-      AND ao.kind = '${CHAT_KIND}'
+      AND ao.kind IN (${CHAT_ITEM_KINDS})
       ${scopeClauses.map((clause) => `AND ${clause}`).join("\n")}
     GROUP BY ${CHAT_CONVERSATION_KEY}
     ORDER BY last_timestamp_ms DESC, title ASC
@@ -3596,6 +3609,8 @@ export async function getChatConversations(
     ...row,
     id: String(row.id),
     message_count: Number(row.message_count ?? 0),
+    event_count: Number(row.event_count ?? 0),
+    in_window_event_count: Number(row.in_window_event_count ?? 0),
     in_window_count: Number(row.in_window_count ?? 0),
     incoming_count: Number(row.incoming_count ?? 0),
     outgoing_count: Number(row.outgoing_count ?? 0),
@@ -3614,8 +3629,15 @@ export async function getChatMessages(params: {
   search?: string;
   scope?: ChatQueryScope;
   timeScope?: InvestigationTimeScope;
+  filterModel?: GridFilterModel;
+  sortModel?: GridSortModel;
 }): Promise<{ rows: DiscussionMessageRow[]; rowCount: number }> {
   const db = await getEvidenceDb(params.evidenceId);
+  let assetGeneration: string | undefined;
+  if (params.conversationId.startsWith('["desktop_signal",') || params.conversationId.startsWith('desktop_signal:')) {
+    try { assetGeneration = await invoke<string>("get_asset_generation", { evidenceId: params.evidenceId }); }
+    catch { /* Messages remain reviewable when media recovery is unavailable. */ }
+  }
   const investigationScope = resolveInvestigationTimeScope(
     params.evidenceId,
     params.partitionId,
@@ -3626,7 +3648,7 @@ export async function getChatMessages(params: {
   const clauses = [
     "ao.evidence_id = $1",
     "ao.partition_id = $2",
-    `ao.kind = '${CHAT_KIND}'`,
+    `ao.kind IN (${CHAT_ITEM_KINDS})`,
     `${CHAT_CONVERSATION_KEY} = $3`,
     ...appendChatScope(params.scope, queryParams),
   ];
@@ -3636,6 +3658,10 @@ export async function getChatMessages(params: {
     const searchParameter = `$${queryParams.length}`;
     const searchableValues = [
       "json_extract(ao.json,'$.body')",
+      "ao.text",
+      "json_extract(ao.json,'$.details.poll.options')",
+      "json_extract(ao.json,'$.details.quote.text')",
+      "json_extract(ao.json,'$.chat.name')",
       "json_extract(ao.json,'$.sender.display_name')",
       "json_extract(ao.json,'$.sender.id')",
       "json_extract(ao.json,'$.conversation.display_name')",
@@ -3653,6 +3679,9 @@ export async function getChatMessages(params: {
         WHERE search_ref.evidence_id = ao.evidence_id
           AND search_ref.partition_id = ao.partition_id
           AND search_ref.parser = ao.parser
+          AND EXISTS (SELECT 1 FROM artifact_objects attachment_owner
+                      WHERE attachment_owner.id = search_ref.artifact_object_id
+                        AND attachment_owner.artifact_id = ao.artifact_id)
           AND search_ref.message_rowid =
               CAST(json_extract(ao.json,'$.source.rowid') AS INTEGER)
           AND LOWER(COALESCE(
@@ -3669,51 +3698,20 @@ export async function getChatMessages(params: {
   const timeMatch = msTimeMatchExpr([CHAT_TS], queryParams, investigationScope);
   if (timeMatch !== "1") clauses.push(timeMatch);
 
-  const whereSql = clauses.join(" AND ");
+  const baseWhere = clauses.join(" AND ");
+  const table = discussionTableQuery(params.filterModel, params.sortModel, queryParams);
+  const cte = `WITH discussion_items AS (
+    SELECT ${CHAT_PROJECTION} FROM artifact_objects ao WHERE ${baseWhere}
+  )`;
   const limitIndex = queryParams.length + 1;
   const offsetIndex = queryParams.length + 2;
-
-  const rows = (await db.select(
-    `
-    SELECT
-      ao.id AS id,
-      -- Canonical link back to the parser's own row, used to attach media.
-      CAST(json_extract(ao.json,'$.source.rowid') AS INTEGER) AS message_rowid,
-      ${CHAT_CONVERSATION_KEY} AS conversation_id,
-      ${CHAT_TS} AS timestamp_ms,
-      json_extract(ao.json,'$.direction') AS direction,
-      json_extract(ao.json,'$.body') AS text,
-      COALESCE(
-        NULLIF(json_extract(ao.json,'$.sender.display_name'), ''),
-        NULLIF(json_extract(ao.json,'$.sender.id'), '')
-      ) AS sender,
-      json_extract(ao.json,'$.sender.id') AS sender_jid,
-      NULL AS recipient_jid,
-      COALESCE(
-        NULLIF(json_extract(ao.json,'$.details.message.type_family'), ''),
-        CASE WHEN CAST(json_extract(ao.json,'$.has_attachments') AS INTEGER) = 1
-             THEN 'media' ELSE 'text' END
-      ) AS type_family,
-      CAST(json_extract(ao.json,'$.details.message.type_code') AS INTEGER) AS type_code,
-      CAST(json_extract(ao.json,'$.details.message.status_code') AS INTEGER) AS status_code,
-      json_extract(ao.json,'$.details.media.local_path') AS media_path,
-      CAST(json_extract(ao.json,'$.details.media.file_size') AS INTEGER) AS media_file_size,
-      json_extract(ao.json,'$.details.media.mime_type') AS media_mime,
-      NULL AS media_url,
-      json_extract(ao.json,'$.source.path') AS source_path,
-      json_extract(ao.json,'$.app.label') AS app_label,
-      ao.parser AS parser,
-      ao.json AS json_raw
-    FROM artifact_objects ao
-    WHERE ${whereSql}
-    ORDER BY ${CHAT_TS} ASC, ao.id ASC
-    LIMIT $${limitIndex} OFFSET $${offsetIndex}
-    `,
-    [...queryParams, params.limit, params.offset],
-  )) as DiscussionMessageRow[];
-
+  const rows = await db.select<DiscussionMessageRow[]>(
+    `${cte} SELECT * FROM discussion_items WHERE ${table.where}
+     ORDER BY ${table.order} LIMIT $${limitIndex} OFFSET $${offsetIndex}`,
+    [...queryParams, Math.max(1, Math.min(200, Math.trunc(params.limit) || 50)), Math.max(0, Math.trunc(params.offset) || 0)],
+  );
   const countRows = await db.select<Array<{ count: number }>>(
-    `SELECT COUNT(*) AS count FROM artifact_objects ao WHERE ${whereSql}`,
+    `${cte} SELECT COUNT(*) AS count FROM discussion_items WHERE ${table.where}`,
     queryParams,
   );
 
@@ -3722,6 +3720,7 @@ export async function getChatMessages(params: {
     params.evidenceId,
     params.partitionId,
     (rows ?? []) as any[],
+    assetGeneration,
   );
 
   return { rows: withMedia, rowCount: Number(countRows?.[0]?.count ?? 0) };
@@ -3735,55 +3734,62 @@ export async function getChatMessages(params: {
  * objects. Both are keyed by the parser's own row id, which the envelope exposes
  * as `source.rowid` — so this works for any chat parser without app-specific code.
  * Lookups stay scoped to the parsers present in the page, because row ids are
- * only unique within a parser.
+ * only unique within a source database. Owner artefact IDs keep profiles apart.
  */
 async function attachChatAttachments(
   db: Database,
   evidenceId: number,
   partitionId: number,
   rows: any[],
+  assetGeneration?: string,
 ): Promise<DiscussionMessageRow[]> {
   const rowids = Array.from(
     new Set(
       rows
-        .map((r) => (r.message_rowid == null ? null : Number(r.message_rowid)))
-        .filter((v): v is number => v != null && Number.isFinite(v)),
+        .filter((r) => r.record_kind !== CHAT_EVENT_KIND)
+        .map((r) => (r.message_rowid == null ? null : String(r.message_rowid)))
+        .filter((v): v is string => v != null),
     ),
   );
-  const parsers = Array.from(new Set(rows.map((r) => r.parser).filter(Boolean)));
+  const parsers = Array.from(new Set(rows.filter((r) => r.record_kind !== CHAT_EVENT_KIND).map((r) => r.parser).filter(Boolean)));
   if (rowids.length === 0 || parsers.length === 0) {
     return rows.map((r) => ({ ...r, attachments: [] })) as DiscussionMessageRow[];
   }
 
-  const attachmentKey = (parser: unknown, rowid: unknown) =>
-    `${String(parser ?? "")}\u0000${Number(rowid)}`;
+  const attachmentKey = (parser: unknown, artifact: unknown, rowid: unknown) =>
+    JSON.stringify([String(parser ?? ""), Number(artifact), String(rowid)]);
   const byMessage = new Map<string, any[]>();
   const idPh = rowids.map((_, i) => `$${i + 3}`).join(", ");
   const parserPh = parsers.map((_, i) => `$${i + 3 + rowids.length}`).join(", ");
-  const args = [evidenceId, partitionId, ...rowids, ...parsers];
+  const artifactIds = Array.from(new Set(rows.map((row) => Number(row.artifact_id)).filter(Number.isSafeInteger)));
+  if (artifactIds.length === 0) return rows.map((row) => ({ ...row, attachments: [] }));
+  const artifactPh = artifactIds.map((_, i) => `$${i + 3 + rowids.length + parsers.length}`).join(", ");
+  const args = [evidenceId, partitionId, ...rowids, ...parsers, ...artifactIds];
 
   if (await hasArtifactAttachmentRefs(db)) {
     const refs = (await db.select(
       `
-      SELECT id, parser, message_rowid, kind, mime, file_name, file_size, duration_seconds,
-             width, height, latitude, longitude, local_path, remote_url,
-             thumbnail_local_path, resolved_file_id, resolved_fs_identifier,
-             resolved_absolute_path, resolved_host_path, resolved_sig_mime,
-             resolved_name, resolved_size, preview_mime, preview_base64
-      FROM artifact_attachment_refs
-      WHERE evidence_id = $1 AND partition_id = $2
-        AND message_rowid IN (${idPh})
-        AND parser IN (${parserPh})
-      ORDER BY message_rowid ASC, id ASC
+      SELECT r.id, r.parser, CAST(r.message_rowid AS TEXT) AS message_rowid, owner.artifact_id,
+             r.kind, r.mime, r.file_name, r.file_size, r.duration_seconds,
+             r.width, r.height, r.latitude, r.longitude, r.local_path, r.remote_url,
+             r.thumbnail_local_path, r.resolved_file_id, r.resolved_fs_identifier,
+             r.resolved_absolute_path, r.resolved_host_path, r.resolved_sig_mime,
+             r.resolved_name, r.resolved_size, r.preview_mime, r.preview_base64
+      FROM artifact_attachment_refs r JOIN artifact_objects owner ON owner.id=r.artifact_object_id
+        AND owner.evidence_id=r.evidence_id AND owner.partition_id=r.partition_id
+      WHERE r.evidence_id = $1 AND r.partition_id = $2
+        AND r.message_rowid IN (${idPh})
+        AND r.parser IN (${parserPh}) AND owner.artifact_id IN (${artifactPh})
+      ORDER BY r.message_rowid ASC, r.id ASC
       `,
       args,
     )) as Array<WhatsAppAttachmentRefRow & { parser: string }>;
 
     for (const ref of refs) {
       if (ref.message_rowid == null) continue;
-      const key = attachmentKey(ref.parser, ref.message_rowid);
+      const key = attachmentKey(ref.parser, ref.artifact_id, ref.message_rowid);
       const list = byMessage.get(key) ?? [];
-      list.push(mapAttachmentRef(ref));
+      list.push(mapAttachmentRef(ref, { evidenceId, partitionId, generation: assetGeneration }));
       byMessage.set(key, list);
     }
   }
@@ -3794,7 +3800,8 @@ async function attachChatAttachments(
     SELECT
       ao.id AS id,
       ao.parser AS parser,
-      CAST(json_extract(ao.json,'$.message.rowid') AS INTEGER) AS message_rowid,
+      ao.artifact_id AS artifact_id,
+      CAST(json_extract(ao.json,'$.message.rowid') AS TEXT) AS message_rowid,
       json_extract(ao.json,'$.attachment.kind') AS kind,
       json_extract(ao.json,'$.attachment.mime') AS mime,
       json_extract(ao.json,'$.attachment.file_name') AS file_name,
@@ -3809,7 +3816,7 @@ async function attachChatAttachments(
     WHERE ao.evidence_id = $1 AND ao.partition_id = $2
       AND ao.kind = 'mobile.communication.attachment'
       AND CAST(json_extract(ao.json,'$.message.rowid') AS INTEGER) IN (${idPh})
-      AND ao.parser IN (${parserPh})
+      AND ao.parser IN (${parserPh}) AND ao.artifact_id IN (${artifactPh})
     ORDER BY message_rowid ASC, ao.id ASC
     `,
     args,
@@ -3823,7 +3830,7 @@ async function attachChatAttachments(
 
   for (const object of objects) {
     if (object.message_rowid == null) continue;
-    const key = attachmentKey(object.parser, object.message_rowid);
+    const key = attachmentKey(object.parser, object.artifact_id, object.message_rowid);
     const list = byMessage.get(key) ?? [];
     // Only add when the refs table did not already describe this message.
     if (list.length === 0) list.push(mapAttachmentRef(object));
@@ -3833,9 +3840,9 @@ async function attachChatAttachments(
   return rows.map((r) => ({
     ...r,
     attachments:
-      r.message_rowid == null
+      r.record_kind === CHAT_EVENT_KIND || r.message_rowid == null
         ? []
-        : (byMessage.get(attachmentKey(r.parser, r.message_rowid)) ?? []),
+        : (byMessage.get(attachmentKey(r.parser, r.artifact_id, r.message_rowid)) ?? []),
   })) as DiscussionMessageRow[];
 }
 
@@ -4132,20 +4139,77 @@ const FIELD_MAP: Record<string, string> = {
   metadata: "metadata",
 };
 
-const QUICK_FILTER_COLUMNS: string[] = [
-  "absolute_path",
-  "name",
+/**
+ * Derived covering index for the Files explorer. system_files rows carry
+ * multi-kilobyte metadata JSON inline, so any predicate outside an index reads
+ * the whole table: on a 370k-file NTFS image each search keystroke cost ~14 s
+ * (page + count). This index follows the listing order and holds the quick
+ * search haystack and timestamps, so listing, directory scope, search, time
+ * filtering and counts are answered from it alone (1-150 ms).
+ * FILE_SEARCH_ATTRS_EXPR must be written identically in the index and in the
+ * queries, otherwise SQLite cannot evaluate it from the index.
+ */
+const FILE_SEARCH_INDEX = "idx_th_files_listing_search";
+const FILE_SEARCH_ATTRS_EXPR = `concat_ws(char(10), ftype, permissions, owner, "group", sig_name, sig_mime, sig_exts, identifier, size)`;
+const FILE_SEARCH_ATTR_FIELDS = new Set([
   "ftype",
   "permissions",
   "owner",
-  `"group"`,
+  "group",
   "sig_name",
   "sig_mime",
   "sig_exts",
-  // numeric -> cast to text for LIKE
-  "CAST(identifier AS TEXT)",
-  "CAST(size AS TEXT)",
-];
+  "identifier",
+  "size",
+]);
+const FILE_LISTING_ORDER = "path_key COLLATE NOCASE ASC, id ASC";
+
+const fileSearchIndexBuilds = new Map<number, Promise<void>>();
+
+/**
+ * Create the Files explorer index on first use. Evidence databases get it once
+ * (one table scan, ~10 s for 370k files); SQLite maintains it afterwards.
+ * `onBuildStart` fires only when a build is needed or already running, so the
+ * UI can explain the pause. Presence is checked on every call because a reset
+ * recreates the evidence database.
+ */
+export async function ensureFileSearchIndex(
+  evidenceId: number,
+  onBuildStart?: () => void,
+): Promise<void> {
+  let build = fileSearchIndexBuilds.get(evidenceId);
+  if (!build) {
+    const db = await getEvidenceDb(evidenceId);
+    const existing = await db.select<Array<{ name: string }>>(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND name = $1",
+      [FILE_SEARCH_INDEX],
+    );
+    if (existing.length > 0) return;
+
+    build = fileSearchIndexBuilds.get(evidenceId);
+    if (!build) {
+      const pending = db
+        .execute(
+          `CREATE INDEX IF NOT EXISTS ${FILE_SEARCH_INDEX} ON system_files(
+             evidence_id, partition_id, is_dir, path_key COLLATE NOCASE, id,
+             ${FILE_SEARCH_ATTRS_EXPR},
+             created, modified, accessed
+           )`,
+        )
+        .then(() => undefined);
+      const settle = () => {
+        if (fileSearchIndexBuilds.get(evidenceId) === pending) {
+          fileSearchIndexBuilds.delete(evidenceId);
+        }
+      };
+      pending.then(settle, settle);
+      fileSearchIndexBuilds.set(evidenceId, pending);
+      build = pending;
+    }
+  }
+  onBuildStart?.();
+  await build;
+}
 
 function isTextLikeField(field: string): boolean {
   return [
@@ -4160,6 +4224,11 @@ function isTextLikeField(field: string): boolean {
     "sig_exts",
     "metadata",
   ].includes(field);
+}
+
+/** Search text for path_key: absolute_path as normalised by the indexer. */
+function toPathKeySearch(raw: string): string {
+  return raw.replace(/\\/g, "/").replace(/\/{2,}/g, "/");
 }
 
 function escapeLike(raw: string): string {
@@ -4202,6 +4271,10 @@ function buildFiltersWithDollarPlaceholders(
   let p = startIndex;
   const params: any[] = [];
   const clauses: string[] = [];
+  const bind = (value: unknown) => {
+    params.push(value);
+    return `$${++p}`;
+  };
 
   const itemClauses: string[] = [];
   for (const item of items) {
@@ -4210,57 +4283,57 @@ function buildFiltersWithDollarPlaceholders(
 
     const op = item.operator;
     const valRaw = item.value;
+    const needsValue = op !== "isEmpty" && op !== "isNotEmpty";
+    // Like the client-side grid, an operator without a value filters nothing.
+    if (needsValue && (valRaw == null || String(valRaw) === "")) continue;
 
-    const likeOp =
-      op === "contains" ||
-      op === "doesNotContain" ||
-      op === "startsWith" ||
-      op === "endsWith";
+    // SQLite LIKE is already ASCII case-insensitive. Paths are matched on
+    // path_key, the indexed and normalised form of absolute_path.
+    const v = String(valRaw ?? "");
+    const isPath = item.field === "absolute_path";
+    const likeTarget = isPath
+      ? "path_key"
+      : isTextLikeField(item.field)
+        ? mapped
+        : `CAST(${mapped} AS TEXT)`;
+    const likeValue = isPath ? toPathKeySearch(v) : v;
 
-    const exprBase =
-      likeOp && !isTextLikeField(item.field)
-        ? `LOWER(CAST(${mapped} AS TEXT))`
-        : likeOp
-          ? `LOWER(${mapped})`
-          : mapped;
+    // A necessary condition evaluated inside the covering index, so wide rows
+    // are only read for candidates (MIME contains: 11.7 s -> 60 ms).
+    const coveredPrefilter = (): string | null => {
+      if (item.field === "name") {
+        return `path_key LIKE ${bind(`%${escapeLike(toPathKeySearch(v))}%`)} ESCAPE '\\'`;
+      }
+      if (FILE_SEARCH_ATTR_FIELDS.has(item.field)) {
+        return `${FILE_SEARCH_ATTRS_EXPR} LIKE ${bind(`%${escapeLike(v)}%`)} ESCAPE '\\'`;
+      }
+      return null;
+    };
 
     switch (op) {
-      case "contains": {
-        const v = String(valRaw ?? "");
-        const ph = `$${++p}`;
-        itemClauses.push(`${exprBase} LIKE ${ph} ESCAPE '\\'`);
-        params.push(`%${escapeLike(v.toLowerCase())}%`);
+      case "contains":
+      case "startsWith":
+      case "endsWith": {
+        const escaped = escapeLike(likeValue);
+        const pattern =
+          op === "contains"
+            ? `%${escaped}%`
+            : op === "startsWith"
+              ? `${escaped}%`
+              : `%${escaped}`;
+        const exact = `${likeTarget} LIKE ${bind(pattern)} ESCAPE '\\'`;
+        const prefilter = coveredPrefilter();
+        itemClauses.push(prefilter ? `(${prefilter} AND ${exact})` : exact);
         break;
       }
       case "doesNotContain": {
-        const v = String(valRaw ?? "");
-        const ph = `$${++p}`;
-        const expr =
-          exprBase.startsWith("LOWER(") || exprBase.startsWith("COALESCE(")
-            ? `COALESCE(${exprBase}, '')`
-            : `COALESCE(LOWER(CAST(${mapped} AS TEXT)), '')`;
-        itemClauses.push(`${expr} NOT LIKE ${ph} ESCAPE '\\'`);
-        params.push(`%${escapeLike(v.toLowerCase())}%`);
+        itemClauses.push(
+          `COALESCE(${likeTarget}, '') NOT LIKE ${bind(`%${escapeLike(likeValue)}%`)} ESCAPE '\\'`,
+        );
         break;
       }
       case "equals": {
-        const ph = `$${++p}`;
-        itemClauses.push(`${mapped} = ${ph}`);
-        params.push(valRaw);
-        break;
-      }
-      case "startsWith": {
-        const v = String(valRaw ?? "");
-        const ph = `$${++p}`;
-        itemClauses.push(`${exprBase} LIKE ${ph} ESCAPE '\\'`);
-        params.push(`${escapeLike(v.toLowerCase())}%`);
-        break;
-      }
-      case "endsWith": {
-        const v = String(valRaw ?? "");
-        const ph = `$${++p}`;
-        itemClauses.push(`${exprBase} LIKE ${ph} ESCAPE '\\'`);
-        params.push(`%${escapeLike(v.toLowerCase())}`);
+        itemClauses.push(`${mapped} = ${bind(valRaw)}`);
         break;
       }
       case "isEmpty": {
@@ -4285,17 +4358,14 @@ function buildFiltersWithDollarPlaceholders(
   }
 
   if (qfValues.length) {
-    const perValueGroups: string[] = [];
-    for (const raw of qfValues) {
-      const v = String(raw ?? "").toLowerCase();
-      const perColumn: string[] = [];
-      for (const col of QUICK_FILTER_COLUMNS) {
-        const ph = `$${++p}`;
-        perColumn.push(`LOWER(${col}) LIKE ${ph} ESCAPE '\\'`);
-        params.push(`%${escapeLike(v)}%`);
-      }
-      perValueGroups.push(`(${perColumn.join(" OR ")})`);
-    }
+    // Both operands are covered by the Files index: the path (which contains
+    // the name) and one haystack of the remaining searchable columns.
+    const perValueGroups = qfValues.map((raw) => {
+      const v = String(raw ?? "");
+      const pathPattern = bind(`%${escapeLike(toPathKeySearch(v))}%`);
+      const attrsPattern = bind(`%${escapeLike(v)}%`);
+      return `(path_key LIKE ${pathPattern} ESCAPE '\\' OR ${FILE_SEARCH_ATTRS_EXPR} LIKE ${attrsPattern} ESCAPE '\\')`;
+    });
     clauses.push(`(${perValueGroups.join(` ${qfLogic.toUpperCase()} `)})`);
   }
 
@@ -4311,10 +4381,11 @@ function buildFileScope(
   listingMode: FileListingMode = "subtree-files",
 ) {
   const resolvedScope = scope ?? { kind: "root" as const };
-  const clauses = ["partition_id = $1"];
+  // $1 = evidence_id, $2 = partition_id: every system_files index leads with both.
+  const clauses = ["evidence_id = $1", "partition_id = $2"];
   const params: any[] = [];
-  let lastIndex = 1;
-  let orderBy = "LOWER(path_key) ASC, path_key ASC, id ASC";
+  let lastIndex = 2;
+  let orderBy = FILE_LISTING_ORDER;
 
   if (listingMode === "direct-children") {
     if (resolvedScope.kind === "file") {
@@ -4342,8 +4413,18 @@ function buildFileScope(
     const normalizedPath = resolvedScope.pathKey;
 
     if (normalizedPath !== ROOT_PATH_KEY) {
-      clauses.push(`path_key LIKE $${++lastIndex} ESCAPE '\\'`);
-      params.push(`${escapeLike(normalizedPath)}/%`);
+      // Descendants of the directory. The NOCASE range seeks the Files index
+      // (ordered by path_key COLLATE NOCASE; '0' follows '/', so [dir/, dir0)
+      // holds every descendant); substr keeps the match case-exact, which a
+      // case-insensitive LIKE did not on case-sensitive filesystems.
+      const lower = `$${++lastIndex}`;
+      const upper = `$${++lastIndex}`;
+      clauses.push(
+        `path_key COLLATE NOCASE >= ${lower}`,
+        `path_key COLLATE NOCASE < ${upper}`,
+        `substr(path_key, 1, length(${lower})) = ${lower}`,
+      );
+      params.push(`${normalizedPath}/`, `${normalizedPath}0`);
     }
   } else if (resolvedScope.kind === "file") {
     clauses.push(`id = $${++lastIndex}`);
@@ -4362,6 +4443,7 @@ export async function getFiles(
   timelineFilter?: TimelineFileFilter,
   scope?: FileQueryScope,
   listingMode: FileListingMode = "subtree-files",
+  options: { knownRowCount?: number | null } = {},
 ): Promise<{ rows: File[]; rowCount: number }> {
   const db = await getEvidenceDb(evidenceId);
 
@@ -4425,31 +4507,47 @@ export async function getFiles(
 
   const limitIndex = p + 1;
   const offsetIndex = p + 2;
+  const whereParams = [evidenceId, partition_id, ...dynamicParams];
 
-  const rowsSql = `
-    SELECT *
-    FROM system_files
-    WHERE ${whereSql}
-    ORDER BY ${scopeSql.orderBy}
-    LIMIT $${limitIndex}
-    OFFSET $${offsetIndex}
-  `;
+  // Select the page ids first: filtering and ordering stay inside the Files
+  // index, and only the returned page reads the wide rows. Sorting SELECT *
+  // pushed every matching row, metadata JSON included, through a temp B-tree.
+  const knownRowCount = options.knownRowCount;
+  const needsCount =
+    knownRowCount == null || !Number.isFinite(knownRowCount) || knownRowCount < 0;
+  const [idRows, countResult] = await Promise.all([
+    db.select<Array<{ id: number }>>(
+      `SELECT id
+       FROM system_files
+       WHERE ${whereSql}
+       ORDER BY ${scopeSql.orderBy}
+       LIMIT $${limitIndex}
+       OFFSET $${offsetIndex}`,
+      [...whereParams, limit, offset],
+    ),
+    needsCount
+      ? db.select<Array<{ count: number }>>(
+          `SELECT COUNT(*) AS count FROM system_files WHERE ${whereSql}`,
+          whereParams,
+        )
+      : Promise.resolve(null),
+  ]);
+  const rowCount = countResult
+    ? Number(countResult[0]?.count ?? 0)
+    : Number(knownRowCount);
 
-  const countSql = `
-    SELECT COUNT(*) AS count
-    FROM system_files
-    WHERE ${whereSql}
-  `;
+  const ids = idRows.map((row) => Number(row.id));
+  if (ids.length === 0) return { rows: [], rowCount };
 
-  const rowsParams = [partition_id, ...dynamicParams, limit, offset];
-  const countParams = [partition_id, ...dynamicParams];
-
-  const rows: File[] = await db.select(rowsSql, rowsParams);
-  const countResult: Array<{ count: number }> = await db.select(
-    countSql,
-    countParams,
+  const pageRows = await db.select<File[]>(
+    `SELECT * FROM system_files WHERE id IN (${ids.map((_, index) => `$${index + 1}`).join(", ")})`,
+    ids,
   );
-  const rowCount = Number(countResult?.[0]?.count ?? 0);
+  const byId = new Map(pageRows.map((row) => [Number(row.id), row]));
+  const rows = ids.flatMap((id) => {
+    const row = byId.get(id);
+    return row ? [row] : [];
+  });
 
   return { rows, rowCount };
 }
@@ -4482,7 +4580,9 @@ export async function deleteEvidences(
   }
 
   await Promise.all(evidenceIds.map((evidenceId) => closeEvidenceDb(evidenceId)));
-  return invoke<EvidenceDeletionResult>("delete_evidences", { evidenceIds });
+  const result = await invoke<EvidenceDeletionResult>("delete_evidences", { evidenceIds });
+  result.deletedEvidenceIds.forEach(purgeEvidenceViews);
+  return result;
 }
 
 const PARSED_ARTEFACT_OBJECT_SORT_FIELDS = {
@@ -4932,6 +5032,8 @@ function normalizeAttachmentKind(
 
 type WhatsAppAttachmentRefRow = {
   id: number;
+  parser?: string;
+  artifact_id?: number;
   message_rowid: number | null;
   kind: string | null;
   mime: string | null;
@@ -4956,16 +5058,22 @@ type WhatsAppAttachmentRefRow = {
   preview_base64: string | null;
 };
 
-function mapAttachmentRef(row: WhatsAppAttachmentRefRow): DiscussionAttachmentRow {
-  const mime = row.resolved_sig_mime ?? row.mime ?? row.preview_mime ?? null;
+function mapAttachmentRef(row: WhatsAppAttachmentRefRow, context?: { evidenceId: number; partitionId: number; generation?: string }): DiscussionAttachmentRow {
+  const referenceOnly = row.parser === "desktop_signal";
+  const mime = referenceOnly ? row.mime : row.resolved_sig_mime ?? row.mime ?? row.preview_mime ?? null;
   const fileName =
-    row.resolved_name ??
+    (referenceOnly ? null : row.resolved_name) ??
     row.file_name ??
     basename(row.local_path);
-  const fileSize = row.resolved_size ?? row.file_size ?? null;
+  const fileSize = referenceOnly ? row.file_size : row.resolved_size ?? row.file_size ?? null;
 
   return {
     id: `attachment:${row.id}`,
+    reference_only: referenceOnly,
+    asset_source: referenceOnly && context?.generation ? {
+      evidenceId: context.evidenceId, partitionId: context.partitionId, referenceId: Number(row.id), generation: context.generation,
+    } : undefined,
+    asset_error: referenceOnly && context && !context.generation ? "Media recovery is unavailable. Refresh the conversation to retry." : undefined,
     kind: normalizeAttachmentKind(row.kind),
     mime,
     file_name: fileName,

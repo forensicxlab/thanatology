@@ -1,5 +1,4 @@
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
-use exhume_body::Body;
 use exhume_filesystem::detected_fs::{detect_filesystem, DetectedFs, ImageStream};
 use exhume_filesystem::filesystem::{FileCommon, Filesystem};
 use exhume_filesystem::folder_impl::FolderFS;
@@ -26,6 +25,91 @@ pub struct MediaSource {
     root_path: Option<String>,
     mime: Option<String>,
     preview: bool,
+    derived: Option<DerivedMediaSource>,
+}
+
+#[derive(Clone, Debug)]
+struct DerivedMediaSource {
+    file: Arc<Mutex<StdFile>>,
+    path: PathBuf,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl DerivedMediaSource {
+    fn validate(&self, file: &StdFile) -> Result<(), String> {
+        let metadata = file
+            .metadata()
+            .map_err(|_| "Recovered asset is unavailable")?;
+        if !self.path.is_file()
+            || metadata.len() != self.size
+            || metadata.modified().ok() != self.modified
+        {
+            return Err("Recovered asset changed; reopen it to verify the cached file.".into());
+        }
+        Ok(())
+    }
+}
+
+/// Register only a backend-verified handle; the webview supplies no host path/key.
+pub(crate) fn register_derived_media(
+    state: &MediaServeState,
+    evidence_id: i64,
+    asset_id: &str,
+    file: StdFile,
+    path: PathBuf,
+    mime: Option<String>,
+) -> Result<String, String> {
+    let metadata = file
+        .metadata()
+        .map_err(|_| "Recovered asset is unavailable")?;
+    let token = hash_media_source(
+        0,
+        Some(&format!("asset:{evidence_id}:{asset_id}")),
+        None,
+        mime.as_deref(),
+        false,
+    );
+    let derived = DerivedMediaSource {
+        file: Arc::new(Mutex::new(file)),
+        path,
+        size: metadata.len(),
+        modified: metadata.modified().ok(),
+    };
+    let mut registry = state.lock().map_err(|_| "Media registry is unavailable")?;
+    if !registry.contains_key(&token)
+        && registry.values().filter(|s| s.derived.is_some()).count() >= 256
+    {
+        if let Some(old) = registry
+            .iter()
+            .find(|(_, s)| s.derived.is_some())
+            .map(|(k, _)| k.clone())
+        {
+            registry.remove(&old);
+        }
+    }
+    registry.insert(
+        token.clone(),
+        MediaSource {
+            file_id: 0,
+            path: None,
+            root_path: None,
+            mime,
+            preview: false,
+            derived: Some(derived),
+        },
+    );
+    Ok(media_source_url(&token))
+}
+
+fn media_source_url(token: &str) -> String {
+    // Tauri's default custom-protocol mapping on WebView2/Android. The app
+    // leaves useHttpsScheme disabled; macOS/Linux use the native scheme.
+    if cfg!(any(target_os = "windows", target_os = "android")) {
+        format!("http://thanatology-media.localhost/{token}")
+    } else {
+        format!("thanatology-media://localhost/{token}")
+    }
 }
 
 #[derive(Serialize)]
@@ -501,7 +585,7 @@ fn hash_media_source(
 
 fn clean_mime(mime: Option<&str>) -> String {
     let mime = mime.unwrap_or("application/octet-stream").trim();
-    if mime.is_empty() || mime.contains('\r') || mime.contains('\n') {
+    if mime.is_empty() || mime.len() > 512 || mime.parse::<tauri::http::HeaderValue>().is_err() {
         "application/octet-stream".to_string()
     } else {
         mime.to_string()
@@ -560,6 +644,14 @@ fn parse_single_range(header_value: &str, total_len: u64) -> Option<(u64, u64)> 
 }
 
 fn media_source_size(state: &SharedState, source: &MediaSource) -> Result<u64, String> {
+    if let Some(derived) = &source.derived {
+        let file = derived
+            .file
+            .lock()
+            .map_err(|_| "Recovered asset is unavailable")?;
+        derived.validate(&file)?;
+        return Ok(derived.size);
+    }
     if let Some(host_path) =
         resolve_host_file_path(source.path.as_deref(), source.root_path.as_deref())
     {
@@ -596,6 +688,24 @@ fn read_media_source_slice(
     offset: u64,
     length: usize,
 ) -> Result<Vec<u8>, String> {
+    if let Some(derived) = &source.derived {
+        let mut file = derived
+            .file
+            .lock()
+            .map_err(|_| "Recovered asset is unavailable")?;
+        derived.validate(&file)?;
+        let available = derived.size.saturating_sub(offset);
+        let count = u64::try_from(length)
+            .map_err(|_| "Invalid media range")?
+            .min(available);
+        let mut bytes = vec![0; usize::try_from(count).map_err(|_| "Invalid media range")?];
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|_| "Recovered asset could not be read")?;
+        file.read_exact(&mut bytes)
+            .map_err(|_| "Recovered asset could not be read")?;
+        derived.validate(&file)?;
+        return Ok(bytes);
+    }
     if let Some(host_path) =
         resolve_host_file_path(source.path.as_deref(), source.root_path.as_deref())
     {
@@ -691,6 +801,17 @@ pub fn serve_media_source_request(
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
             "accept-ranges, content-length, content-range",
         );
+
+    if source.derived.is_some()
+        && request.method() == Method::GET
+        && range_header.is_none()
+        && total_len > 64 * 1024 * 1024
+    {
+        return empty_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Use range requests or save this recovered asset.",
+        );
+    }
 
     if request.method() == Method::HEAD {
         return builder
@@ -796,6 +917,7 @@ fn compute_hash_from_host_file(path: &Path, algorithm: &str) -> Result<String, S
 
 #[tauri::command]
 pub fn get_fs_info(
+    app: tauri::AppHandle,
     state: tauri::State<'_, SharedState>,
     path: String,
     offset: u64,
@@ -804,7 +926,9 @@ pub fn get_fs_info(
 ) -> Result<FsInfo, String> {
     if Path::new(&path).is_dir() {
         let mut fs = FolderFS::new(PathBuf::from(&path));
-        let _ = fs.walk_fs(&mut |_| {}); // Populate cache for subsequent reads
+        // Populate the folder lookup cache using the same validation as indexing.
+        fs.walk_fs(&exhume_filesystem::WalkOptions::default(), &mut |_| Ok(()))
+            .map_err(|error| error.to_string())?;
         let filesystem_type = fs.filesystem_type();
         let block_size = fs.block_size();
         let metadata = fs.get_metadata().map_err(|e| e.to_string())?;
@@ -821,8 +945,7 @@ pub fn get_fs_info(
         return Ok(info);
     }
 
-    let mut body: Body = Body::try_new(path.clone(), "auto")
-        .map_err(|err| format!("Unable to open evidence source '{path}': {err}"))?;
+    let body = crate::modules::th_image_credentials::open_image(&app, &path)?;
     // For a whole-disk logical image (offset == 0), always use the body's declared
     // logical size so compressed formats (AFF4, EWF) report the uncompressed size.
     // For sub-partitions (offset > 0) the caller-supplied sector count is authoritative.
@@ -836,13 +959,10 @@ pub fn get_fs_info(
             bitlocker_fvek: Some(f),
         }
     });
-    let fs = match detect_filesystem(&mut body, offset, bytes_size, key_material) {
+    let fs = match detect_filesystem(&body, offset, bytes_size, key_material) {
         Ok(fs) => fs,
         Err(err) => {
-            return Err(format!(
-                "Error detecting the filesystem: {}",
-                err.to_string()
-            ));
+            return Err(format!("Error detecting the filesystem: {}", err));
         }
     };
 
@@ -885,6 +1005,7 @@ pub fn register_media_source(
         root_path,
         mime,
         preview,
+        derived: None,
     };
 
     media_state
@@ -893,7 +1014,7 @@ pub fn register_media_source(
         .insert(token.clone(), source);
 
     Ok(MediaSourceUrl {
-        url: format!("thanatology-media://localhost/{token}"),
+        url: media_source_url(&token),
     })
 }
 
@@ -1133,12 +1254,14 @@ pub fn parse_plist_file(
 
 #[tauri::command]
 pub fn dump_file_to_disk(
+    app: tauri::AppHandle,
     state: State<'_, SharedState>,
     file_id: u64,
     destination_path: String,
     path: Option<String>,
     root_path: Option<String>,
 ) -> Result<(), String> {
+    let _update_work = crate::modules::th_updater::begin_work(&app, "File export or hashing")?;
     info!("Dumping file {:?} to {}", file_id, destination_path);
 
     if let Some(host_path) = resolve_host_file_path(path.as_deref(), root_path.as_deref()) {
@@ -1189,12 +1312,14 @@ use md5::Md5;
 
 #[tauri::command]
 pub fn compute_hash(
+    app: tauri::AppHandle,
     state: State<'_, SharedState>,
     file_id: u64,
     algorithm: String,
     path: Option<String>,
     root_path: Option<String>,
 ) -> Result<String, String> {
+    let _update_work = crate::modules::th_updater::begin_work(&app, "File export or hashing")?;
     info!("Computing {} hash for file {:?}", algorithm, file_id);
 
     if let Some(host_path) = resolve_host_file_path(path.as_deref(), root_path.as_deref()) {
@@ -1254,6 +1379,98 @@ pub fn compute_hash(
             Ok(format!("{:x}", result))
         }
         _ => Err(format!("Unsupported algorithm: {}", algorithm)),
+    }
+}
+
+#[cfg(test)]
+mod recovered_media_tests {
+    use super::*;
+
+    fn request(
+        state: &MediaServeState,
+        url: &str,
+        method: Method,
+        range: Option<&str>,
+    ) -> HttpResponse<Vec<u8>> {
+        let mut request = HttpRequest::builder().uri(url).method(method);
+        if let Some(range) = range {
+            request = request.header(header::RANGE, range);
+        }
+        serve_media_source_request(
+            Arc::new(Mutex::new(None)),
+            state.clone(),
+            request.body(Vec::new()).unwrap(),
+        )
+    }
+    #[test]
+    fn verified_media_uses_its_own_handle_and_invalidates_deleted_or_changed_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("verified-asset");
+        std::fs::write(&path, b"verified plaintext").unwrap();
+        let state = MediaServeState::default();
+        let url = register_derived_media(
+            &state,
+            1,
+            "test-asset",
+            StdFile::open(&path).unwrap(),
+            path.clone(),
+            Some("image/png\0invalid".into()),
+        )
+        .unwrap();
+        let head = request(&state, &url, Method::HEAD, None);
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers()[header::CONTENT_LENGTH], "18");
+        assert_eq!(
+            head.headers()[header::CONTENT_TYPE],
+            "application/octet-stream"
+        );
+        assert!(head.body().is_empty());
+        let range = request(&state, &url, Method::GET, Some("bytes=0-7"));
+        assert_eq!(range.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(range.body(), b"verified");
+        assert_eq!(range.headers()[header::CONTENT_RANGE], "bytes 0-7/18");
+        std::fs::write(&path, b"changed").unwrap();
+        assert_eq!(
+            request(&state, &url, Method::GET, None).status(),
+            StatusCode::NOT_FOUND
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            request(&state, &url, Method::GET, None).status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    #[test]
+    fn large_recovered_media_requires_bounded_range_requests() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("large");
+        let file = StdFile::create(&path).unwrap();
+        file.set_len(65 * 1024 * 1024).unwrap();
+        let state = MediaServeState::default();
+        let url = register_derived_media(
+            &state,
+            1,
+            "large-asset",
+            StdFile::open(&path).unwrap(),
+            path,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            request(&state, &url, Method::GET, None).status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            request(&state, &url, Method::HEAD, None).status(),
+            StatusCode::OK
+        );
+        let range = request(&state, &url, Method::GET, Some("bytes=0-"));
+        assert_eq!(range.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(range.body().len(), 2 * 1024 * 1024);
+        assert_eq!(
+            request(&state, &url, Method::GET, Some("bytes=999999999-")).status(),
+            StatusCode::RANGE_NOT_SATISFIABLE
+        );
     }
 }
 

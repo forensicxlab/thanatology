@@ -1,3 +1,4 @@
+import EncryptedImageGate from "./components/evidences/EncryptedImageGate";
 import { createRoot } from "react-dom/client";
 import "@fontsource/roboto/300.css";
 import "@fontsource/roboto/400.css";
@@ -31,7 +32,14 @@ function AgentApp() {
   return (
     <ThemeProvider theme={theme}>
       <CssBaseline />
-      <AgentWorkspace evidenceId={evidenceId} />
+      <EncryptedImageGate
+        evidenceId={evidenceId}
+        renderLocked={(content) => (
+          <WindowFrame windowName="AI Agent" title="Exhume Agent">{content}</WindowFrame>
+        )}
+      >
+        <AgentWorkspace evidenceId={evidenceId} />
+      </EncryptedImageGate>
     </ThemeProvider>
   );
 }

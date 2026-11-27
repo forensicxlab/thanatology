@@ -744,6 +744,8 @@ export type DiscussionConversationRow = {
   chat_jid: string | null;
   source_path: string | null;
   message_count: number;
+  event_count?: number;
+  in_window_event_count?: number;
   /** Messages inside the active global time window. */
   in_window_count: number;
   incoming_count: number;
@@ -765,6 +767,10 @@ export type DiscussionAttachmentKind =
 
 export type DiscussionAttachmentRow = {
   id: string;
+  /** Media is retained as a reference and must not be loaded as a plaintext preview. */
+  reference_only?: boolean;
+  asset_source?: { evidenceId: number; partitionId: number; referenceId: number; generation: string };
+  asset_error?: string;
   kind: DiscussionAttachmentKind;
   mime: string | null;
   file_name: string | null;
@@ -788,9 +794,12 @@ export type DiscussionAttachmentRow = {
 
 export type DiscussionMessageRow = {
   id: number;
+  record_kind?: string;
+  receipt_status?: string;
   /** Parser is part of message identity because source rowids are per database. */
   parser: string;
-  message_rowid: number | null;
+  artifact_id?: number;
+  message_rowid: number | string | null;
   conversation_id: string;
   timestamp_ms: number | null;
   direction: string | null;
@@ -833,4 +842,99 @@ export interface ArtifactCategoryCount {
 export interface TopSignature {
   sig_name: string;
   count: number;
+}
+
+/* ----------------  Investigator annotations (main database)  ---------- */
+
+export type AnnotationItemKind = "file" | "artifact";
+
+export type InvestigationTagColor =
+  | "default"
+  | "primary"
+  | "secondary"
+  | "error"
+  | "warning"
+  | "info"
+  | "success";
+
+/** A case-scoped tag; names are unique per case, ignoring case. */
+export interface InvestigationTag {
+  id: number;
+  case_id: number;
+  name: string;
+  color: InvestigationTagColor;
+  created_at: string;
+}
+
+export interface InvestigationTagSummary extends InvestigationTag {
+  /** Annotated items carrying the tag within the queried evidence scope. */
+  item_count: number;
+}
+
+export interface AnnotationComment {
+  id: number;
+  item_id: number;
+  body: string;
+  /** ISO-8601 UTC. */
+  created_at: string;
+  updated_at: string | null;
+}
+
+/** An evidence item an investigator can tag or comment on. */
+export interface AnnotationTarget {
+  itemKind: AnnotationItemKind;
+  evidenceId: number;
+  partitionId: number;
+  /** `system_files.id` or `artifact_objects.id` in the current evidence DB. */
+  itemRef: number;
+  /** Stable identity that survives re-processing (row ids do not). */
+  locator: string;
+  /** Path or artefact summary shown to the investigator. */
+  label: string;
+  /** JSON snapshot of the item when it was first annotated. */
+  snapshot: string | null;
+}
+
+export interface ItemAnnotations {
+  itemId: number | null;
+  tags: InvestigationTag[];
+  comments: AnnotationComment[];
+}
+
+export interface AnnotationBadge {
+  tags: InvestigationTag[];
+  commentCount: number;
+}
+
+/**
+ * How an annotated item maps onto the current evidence database:
+ * `resolved` by its recorded row id, `relocated` by its stable identity
+ * after re-processing, or `unresolved` when it no longer exists.
+ */
+export type AnnotationResolution = "resolved" | "relocated" | "unresolved";
+
+export interface AnnotatedItemRow {
+  id: number;
+  item_kind: AnnotationItemKind;
+  partition_id: number;
+  item_ref: number;
+  locator: string;
+  label: string;
+  snapshot: string | null;
+  created_at: string;
+  tags: InvestigationTag[];
+  comment_count: number;
+  latest_comment: string | null;
+  latest_comment_at: string | null;
+  resolution: AnnotationResolution;
+  /** Current row id of the item (file or parsed object) when resolved. */
+  current_ref: number | null;
+  /** The file itself, or the source file of a parsed artefact object. */
+  file_id: number | null;
+  file_identifier: number | null;
+  file_path: string | null;
+  file_size: number | null;
+  sig_mime: string | null;
+  artifact_parser: string | null;
+  artifact_kind: string | null;
 }

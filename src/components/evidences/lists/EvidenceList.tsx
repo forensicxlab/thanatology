@@ -162,6 +162,8 @@ const EvidenceCard: React.FC<EvidenceCardProps> = ({
           "info",
           "No active processing task was found. Incomplete analysis data was removed and the evidence was reset to Not processed.",
         );
+      } else if (result.outcome === "recoveryStopped") {
+        display_message("info", "Recovery stopped. Existing analysis remains reviewable.");
       } else {
         display_message(
           "info",

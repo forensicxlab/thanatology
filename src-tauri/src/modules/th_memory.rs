@@ -208,6 +208,7 @@ pub async fn discover_memory_dma(
     app: AppHandle,
     state: State<'_, MemoryExecutionState>,
 ) -> Result<DiscoverMemoryDmaResponse, String> {
+    let update_work = crate::modules::th_updater::begin_work(&app, "Memory analysis")?;
     let _guard = state.lock.lock().await;
 
     reset_results(&request.session_id, &app);
@@ -227,7 +228,9 @@ pub async fn discover_memory_dma(
     let process_limit = request.process_limit.unwrap_or(DEFAULT_PROBE_LIMIT).max(1);
     let app_handle = app.clone();
 
+    let blocking_work = update_work.for_task();
     let probe = tokio::task::spawn_blocking(move || -> Result<_> {
+        let _update_work = blocking_work;
         exhume_memory::runtime::configure_runtime_paths();
         emit_status(
             &session_id,
@@ -314,6 +317,7 @@ pub async fn run_memory_module(
     app: AppHandle,
     state: State<'_, MemoryExecutionState>,
 ) -> Result<MemoryModuleExecutionResponse, String> {
+    let update_work = crate::modules::th_updater::begin_work(&app, "Memory analysis")?;
     let _guard = state.lock.lock().await;
 
     let module_kind = MemoryModuleKind::try_from(request.module_id.as_str())?;
@@ -348,7 +352,9 @@ pub async fn run_memory_module(
     let output_path = request.output_path.and_then(normalize_optional);
     let app_handle = app.clone();
 
+    let blocking_work = update_work.for_task();
     let response = tokio::task::spawn_blocking(move || -> Result<MemoryModuleExecutionResponse> {
+        let _update_work = blocking_work;
         exhume_memory::runtime::configure_runtime_paths();
         let service = build_memory_service(connector, connector_type, os_kind, linux_profile);
 

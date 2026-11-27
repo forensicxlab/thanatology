@@ -25,6 +25,10 @@ import {
   useTimeFilterStore,
 } from "../../../store/timeFilterStore";
 import TimeFilterBanner from "./TimeFilterBanner";
+import {
+  FilteredBar,
+  usePersistentDataGrid,
+} from "./categories/common/persistentGrid";
 
 /* ------------------------------------------------------------------ */
 /* Utility                                                             */
@@ -32,6 +36,31 @@ import TimeFilterBanner from "./TimeFilterBanner";
 function sleep(ms: number) {
   return new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
+
+const DEFAULT_VISIBILITY = {
+  permissions: false,
+  group: false,
+  modified: false,
+  accessed: false,
+};
+/** The tag column repeats the selected tag when the grid is scoped to one. */
+const DEFAULT_VISIBILITY_TAGGED = { ...DEFAULT_VISIBILITY, tag: false };
+
+const AUTOSIZE_COLS = [
+  "identifier",
+  "tag",
+  "sig_mime",
+  "artifact_name",
+  "absolute_path",
+  "size",
+  "created",
+  "modified",
+  "accessed",
+  "permissions",
+  "group",
+  "owner",
+  "actions",
+];
 
 interface ArtifactsProps {
   evidence_id: number;
@@ -118,38 +147,36 @@ const Artifacts: React.FC<ArtifactsProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [paginationModel, setPaginationModel] = useState({
-    page: 0,
-    pageSize: 20,
+  const grid = usePersistentDataGrid({
+    evidenceId: evidence_id,
+    partitionId: partition_id,
+    viewId: `artifacts.${category}.${tag ?? "all"}${parser ? `.${parser}` : ""}`,
+    layoutId: `artifacts.${category}`,
+    defaultVisibility: tag ? DEFAULT_VISIBILITY_TAGGED : DEFAULT_VISIBILITY,
+    defaultPagination: { page: 0, pageSize: 20 },
   });
+  const { filterModel, paginationModel } = grid;
+  const setPaginationModel = grid.gridProps.onPaginationModelChange!;
+  const layoutRef = React.useRef(grid.layout);
+  layoutRef.current = grid.layout;
 
-  const [filterModel, setFilterModel] = useState<any>({
-    items: [],
-  });
-
-  const AUTOSIZE_COLS = [
-    "identifier",
-    "tag",
-    "sig_mime",
-    "artifact_name",
-    "absolute_path",
-    "size",
-    "created",
-    "modified",
-    "accessed",
-    "permissions",
-    "group",
-    "owner",
-    "actions",
-  ];
-
+  // Columns the investigator resized or hid keep their layout.
   const runAutosize = React.useCallback(() => {
-    apiRef.current?.autosizeColumns({
-      columns: AUTOSIZE_COLS,
-      includeHeaders: true,
-      includeOutliers: true,
-      disableColumnVirtualization: true, // if you want off-screen columns measured too
-    });
+    const layout = layoutRef.current;
+    const columns = AUTOSIZE_COLS.filter(
+      (field) =>
+        layout.columnVisibilityModel[field] !== false &&
+        !layout.userSizedFields.has(field),
+    );
+    if (columns.length === 0) return;
+    void layout.autosize(() =>
+      apiRef.current?.autosizeColumns({
+        columns,
+        includeHeaders: true,
+        includeOutliers: true,
+        disableColumnVirtualization: true,
+      }),
+    );
   }, [apiRef]);
 
   useEffect(() => {
@@ -201,7 +228,7 @@ const Artifacts: React.FC<ArtifactsProps> = ({
         partition_id,
         offset,
         pageSize,
-        filterModel,
+        filterModel as any,
         tag,
         parser,
         timeScope,
@@ -220,35 +247,14 @@ const Artifacts: React.FC<ArtifactsProps> = ({
 
       /* Defer autosizing to the next macrotask so the grid has time to render the new content */
       await sleep(0);
-
-      apiRef.current?.autosizeColumns({
-        /* Limit autosize to the columns we actually render */
-        columns: [
-          "identifier",
-          "tag",
-          "sig_mime",
-          "artifact_name",
-          "absolute_path",
-          "size",
-          "created",
-          "modified",
-          "accessed",
-          "permissions",
-          "group",
-          "owner",
-          "actions",
-        ],
-        includeHeaders: true,
-        includeOutliers: true,
-        disableColumnVirtualization: true,
-      });
+      runAutosize();
     } catch (err) {
       if (requestSequence.current !== requestId) return;
       setLoading(false);
       setError((err as Error).message || "Unknown error");
     }
   }, [
-    apiRef,
+    runAutosize,
     category,
     tag,
     parser,
@@ -267,12 +273,18 @@ const Artifacts: React.FC<ArtifactsProps> = ({
     };
   }, [loadArtifacts]);
 
+  // A new time window restarts at the first page (filter changes are handled
+  // by the grid); a remount keeps the remembered page.
+  const timeScopeKey = JSON.stringify(timeScope ?? null);
+  const previousTimeScopeKey = React.useRef(timeScopeKey);
   useEffect(() => {
-    setPaginationModel((prev) => ({ ...prev, page: 0 }));
-  }, [filterModel, timeScope]);
+    if (previousTimeScopeKey.current === timeScopeKey) return;
+    previousTimeScopeKey.current = timeScopeKey;
+    setPaginationModel({ page: 0, pageSize: paginationModel.pageSize });
+  }, [timeScopeKey, paginationModel.pageSize, setPaginationModel]);
 
   /* Columns */
-  const columns: GridColDef[] = useMemo(
+  const baseColumns: GridColDef[] = useMemo(
     () => [
       { field: "identifier", headerName: "File Identifier" },
 
@@ -402,6 +414,10 @@ const Artifacts: React.FC<ArtifactsProps> = ({
     ],
     [evidence_id, partition_id],
   );
+  const columns = useMemo(
+    () => grid.layout.applyLayout(baseColumns),
+    [baseColumns, grid.layout.applyLayout],
+  );
 
   /* Detail panel handlers */
   const getDetailPanelContent = useCallback(
@@ -422,8 +438,11 @@ const Artifacts: React.FC<ArtifactsProps> = ({
           Failed to load artifact source files: {error}
         </Alert>
       )}
+      <FilteredBar active={grid.filtered} onClear={grid.clearFilters} />
       <DataGridPro
+        key={grid.layout.key}
         apiRef={apiRef}
+        {...grid.gridProps}
         density="compact"
         columns={columns}
         rows={rows}
@@ -434,26 +453,13 @@ const Artifacts: React.FC<ArtifactsProps> = ({
         disableRowSelectionOnClick
         pagination
         paginationMode="server"
-        paginationModel={paginationModel}
-        onPaginationModelChange={setPaginationModel}
         filterMode="server"
-        filterModel={filterModel}
-        onFilterModelChange={setFilterModel}
         rowCount={rowCount}
         pageSizeOptions={[20, 25, 50, 100]}
         getDetailPanelContent={getDetailPanelContent}
         getDetailPanelHeight={getDetailPanelHeight}
         initialState={{
           pinnedColumns: { left: [GRID_DETAIL_PANEL_TOGGLE_FIELD] },
-          columns: {
-            columnVisibilityModel: {
-              permissions: false,
-              group: false,
-              modified: false,
-              accessed: false,
-              tag: !tag,
-            },
-          },
         }}
         sx={{
           "& .MuiDataGrid-detailPanel": {

@@ -3,7 +3,6 @@ import {
   DataGridPro,
   GridActionsCellItem,
   type GridColDef,
-  type GridPaginationModel,
   type GridSortModel,
 } from "@mui/x-data-grid-pro";
 import {
@@ -53,12 +52,47 @@ import {
   useTimeFilterStore,
 } from "../../../../../store/timeFilterStore";
 import TimeFilterBanner from "../../TimeFilterBanner";
+import { usePersistedViewState } from "../../../../../store/viewStateStore";
+import {
+  FilteredChip,
+  sanitizeSortModel,
+  useGridViewIds,
+  usePersistedPagination,
+  usePersistentColumns,
+} from "../common/persistentGrid";
 import {
   formatBytes,
   renderTimestampCell,
 } from "../mobile/common";
 
 const PAGE_SIZE_OPTIONS = [25, 50, 100, 250];
+const EMPTY_INVENTORY_FILTERS = {
+  platform: "",
+  objectKind: "",
+  parser: "",
+  installType: "",
+  state: "",
+};
+const EMPTY_OBSERVATION_FILTERS = { platform: "", objectKind: "", parser: "" };
+const EMPTY_EVENT_FILTERS = { platform: "", parser: "", eventType: "", subjectType: "" };
+const sanitizeText = (stored: unknown) => (typeof stored === "string" ? stored : undefined);
+const sanitizePane = (stored: unknown): Pane | undefined =>
+  stored === "inventory" || stored === "events" || stored === "observations"
+    ? stored
+    : undefined;
+/** Accepts a stored facet selection only if it has exactly the expected string fields. */
+function facetSanitizer<T extends Record<string, string>>(empty: T) {
+  return (stored: unknown): T | undefined => {
+    if (!stored || typeof stored !== "object") return undefined;
+    const value = stored as Record<string, unknown>;
+    return Object.keys(empty).every((key) => typeof value[key] === "string")
+      ? ({ ...empty, ...value } as T)
+      : undefined;
+  };
+}
+const sanitizeInventoryFilters = facetSanitizer(EMPTY_INVENTORY_FILTERS);
+const sanitizeObservationFilters = facetSanitizer(EMPTY_OBSERVATION_FILTERS);
+const sanitizeEventFilters = facetSanitizer(EMPTY_EVENT_FILTERS);
 // Let React StrictMode discard its first effect pass before any SQLite work starts.
 const REQUEST_START_DELAY_MS = 0;
 
@@ -269,24 +303,35 @@ export default function InstalledApplicationsView({
   const { start, end, fileTimeField } = useTimeFilter();
   const scopeEvidenceId = useTimeFilterStore((state) => state.evidenceId);
   const scopePartitionId = useTimeFilterStore((state) => state.partitionId);
-  const [pane, setPane] = React.useState<Pane>("inventory");
-  const [searchInput, setSearchInput] = React.useState("");
-  const [search, setSearch] = React.useState("");
-  const [inventoryFilters, setInventoryFilters] = React.useState<InventoryFilters>({
-    platform: "",
-    objectKind: "",
-    parser: "",
-    installType: "",
-    state: "",
-  });
-  const [observationFilters, setObservationFilters] =
-    React.useState<ObservationFilters>({ platform: "", objectKind: "", parser: "" });
-  const [eventFilters, setEventFilters] = React.useState<EventFilters>({
-    platform: "",
-    parser: "",
-    eventType: "",
-    subjectType: "",
-  });
+  const ids = useGridViewIds("installed-applications", "installed-applications");
+  const viewScope = React.useMemo(
+    () => ({ evidenceId, partitionId, viewId: ids.stateId }),
+    [evidenceId, ids.stateId, partitionId],
+  );
+  const inventoryLayout = usePersistentColumns(`${ids.layoutId}.inventory`);
+  const eventLayout = usePersistentColumns(`${ids.layoutId}.events`);
+  const observationLayout = usePersistentColumns(`${ids.layoutId}.observations`);
+  const [pane, setPane] = usePersistedViewState<Pane>(viewScope, "pane", "inventory", sanitizePane);
+  const [searchInput, setSearchInput] = usePersistedViewState(viewScope, "search", "", sanitizeText);
+  const [search, setSearch] = React.useState(() => searchInput.trim());
+  const [inventoryFilters, setInventoryFilters] = usePersistedViewState<InventoryFilters>(
+    viewScope,
+    "inventoryFilters",
+    EMPTY_INVENTORY_FILTERS,
+    sanitizeInventoryFilters,
+  );
+  const [observationFilters, setObservationFilters] = usePersistedViewState<ObservationFilters>(
+    viewScope,
+    "observationFilters",
+    EMPTY_OBSERVATION_FILTERS,
+    sanitizeObservationFilters,
+  );
+  const [eventFilters, setEventFilters] = usePersistedViewState<EventFilters>(
+    viewScope,
+    "eventFilters",
+    EMPTY_EVENT_FILTERS,
+    sanitizeEventFilters,
+  );
   const [inventoryRows, setInventoryRows] = React.useState<InstalledApplicationRow[]>([]);
   const [observationRows, setObservationRows] = React.useState<
     InstalledApplicationObservationRow[]
@@ -302,21 +347,39 @@ export default function InstalledApplicationsView({
   const [loadedEventFacetKey, setLoadedEventFacetKey] = React.useState<
     string | null
   >(null);
-  const [inventoryPagination, setInventoryPagination] =
-    React.useState<GridPaginationModel>({ page: 0, pageSize: 50 });
-  const [observationPagination, setObservationPagination] =
-    React.useState<GridPaginationModel>({ page: 0, pageSize: 50 });
-  const [eventPagination, setEventPagination] =
-    React.useState<GridPaginationModel>({ page: 0, pageSize: 50 });
-  const [inventorySort, setInventorySort] = React.useState<GridSortModel>([
-    { field: "display_name", sort: "asc" },
-  ]);
-  const [observationSort, setObservationSort] = React.useState<GridSortModel>([
-    { field: "display_name", sort: "asc" },
-  ]);
-  const [eventSort, setEventSort] = React.useState<GridSortModel>([
-    { field: "timestamp_ms", sort: "desc" },
-  ]);
+  const [inventoryPagination, setInventoryPagination] = usePersistedPagination(
+    viewScope,
+    { page: 0, pageSize: 50 },
+    "inventoryPagination",
+  );
+  const [observationPagination, setObservationPagination] = usePersistedPagination(
+    viewScope,
+    { page: 0, pageSize: 50 },
+    "observationPagination",
+  );
+  const [eventPagination, setEventPagination] = usePersistedPagination(
+    viewScope,
+    { page: 0, pageSize: 50 },
+    "eventPagination",
+  );
+  const [inventorySort, setInventorySort] = usePersistedViewState<GridSortModel>(
+    viewScope,
+    "inventorySort",
+    [{ field: "display_name", sort: "asc" }],
+    sanitizeSortModel,
+  );
+  const [observationSort, setObservationSort] = usePersistedViewState<GridSortModel>(
+    viewScope,
+    "observationSort",
+    [{ field: "display_name", sort: "asc" }],
+    sanitizeSortModel,
+  );
+  const [eventSort, setEventSort] = usePersistedViewState<GridSortModel>(
+    viewScope,
+    "eventSort",
+    [{ field: "timestamp_ms", sort: "desc" }],
+    sanitizeSortModel,
+  );
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [selected, setSelected] = React.useState<DetailSelection | null>(null);
@@ -370,18 +433,8 @@ export default function InstalledApplicationsView({
       return;
     }
     investigationScope.current = { evidenceId, partitionId };
-    setPane("inventory");
-    setSearchInput("");
-    setSearch("");
-    setInventoryFilters({
-      platform: "",
-      objectKind: "",
-      parser: "",
-      installType: "",
-      state: "",
-    });
-    setObservationFilters({ platform: "", objectKind: "", parser: "" });
-    setEventFilters({ platform: "", parser: "", eventType: "", subjectType: "" });
+    // Pane, search and filters follow the scope through usePersistedViewState.
+    setSearch(searchInput.trim());
     inventoryCountCache.current.clear();
     observationCountCache.current.clear();
     eventCountCache.current.clear();
@@ -428,21 +481,40 @@ export default function InstalledApplicationsView({
     [evidenceId, partitionId, search, timeScope?.endMs, timeScope?.startMs],
   );
 
+  // New filters restart each pane at its first page; a remount keeps pages.
+  const previousFilterKeys = React.useRef({
+    inventory: inventoryFilterKey,
+    observations: observationFilterKey,
+    events: eventFilterKey,
+  });
   React.useEffect(() => {
-    setInventoryPagination((current) =>
-      current.page === 0 ? current : { ...current, page: 0 },
-    );
-  }, [inventoryFilterKey]);
+    if (previousFilterKeys.current.inventory === inventoryFilterKey) return;
+    previousFilterKeys.current.inventory = inventoryFilterKey;
+    setInventoryPagination({ page: 0, pageSize: inventoryPagination.pageSize });
+  }, [inventoryFilterKey, inventoryPagination.pageSize, setInventoryPagination]);
   React.useEffect(() => {
-    setObservationPagination((current) =>
-      current.page === 0 ? current : { ...current, page: 0 },
-    );
-  }, [observationFilterKey]);
+    if (previousFilterKeys.current.observations === observationFilterKey) return;
+    previousFilterKeys.current.observations = observationFilterKey;
+    setObservationPagination({ page: 0, pageSize: observationPagination.pageSize });
+  }, [observationFilterKey, observationPagination.pageSize, setObservationPagination]);
   React.useEffect(() => {
-    setEventPagination((current) =>
-      current.page === 0 ? current : { ...current, page: 0 },
-    );
-  }, [eventFilterKey]);
+    if (previousFilterKeys.current.events === eventFilterKey) return;
+    previousFilterKeys.current.events = eventFilterKey;
+    setEventPagination({ page: 0, pageSize: eventPagination.pageSize });
+  }, [eventFilterKey, eventPagination.pageSize, setEventPagination]);
+
+  const filtered =
+    searchInput.trim() !== "" ||
+    Object.values(inventoryFilters).some(Boolean) ||
+    Object.values(observationFilters).some(Boolean) ||
+    Object.values(eventFilters).some(Boolean);
+  const clearFilters = () => {
+    setSearchInput("");
+    setSearch("");
+    setInventoryFilters(EMPTY_INVENTORY_FILTERS);
+    setObservationFilters(EMPTY_OBSERVATION_FILTERS);
+    setEventFilters(EMPTY_EVENT_FILTERS);
+  };
 
   const usesApplicationFacets = pane !== "events";
   const usesEventFacets = pane === "events";
@@ -866,6 +938,18 @@ export default function InstalledApplicationsView({
   const selectedRow = selected?.row ?? null;
   const selectedRaw = prettyJson(selectedRow?.json);
   const isInventoryDetail = selected?.pane === "inventory";
+  const inventoryGridColumns = React.useMemo(
+    () => inventoryLayout.applyLayout(inventoryColumns),
+    [inventoryColumns, inventoryLayout.applyLayout],
+  );
+  const eventGridColumns = React.useMemo(
+    () => eventLayout.applyLayout(eventColumns),
+    [eventColumns, eventLayout.applyLayout],
+  );
+  const observationGridColumns = React.useMemo(
+    () => observationLayout.applyLayout(observationColumns),
+    [observationColumns, observationLayout.applyLayout],
+  );
 
   return (
     <Box
@@ -920,6 +1004,7 @@ export default function InstalledApplicationsView({
           useFlexGap
           sx={{ p: 0.75, alignItems: "center", flexWrap: "wrap" }}
         >
+          <FilteredChip active={filtered} onClear={clearFilters} />
           <TextField
             size="small"
             value={searchInput}
@@ -1006,8 +1091,11 @@ export default function InstalledApplicationsView({
       <Paper variant="outlined" sx={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
         {pane === "inventory" && (
           <DataGridPro
+            key={inventoryLayout.key}
+            {...inventoryLayout.gridProps}
+            slotProps={inventoryLayout.slotProps}
             rows={inventoryRows}
-            columns={inventoryColumns}
+            columns={inventoryGridColumns}
             loading={loading}
             rowCount={inventoryCount}
             pagination
@@ -1024,14 +1112,17 @@ export default function InstalledApplicationsView({
             disableRowSelectionOnClick
             pinnedColumns={{ left: ["is_present", "display_name"], right: ["actions"] }}
             onRowDoubleClick={({ row }) => showDetails({ pane: "inventory", row })}
-            slots={{ noRowsOverlay: () => <EmptyRows text="No installed application instances match this scope." /> }}
+            slots={{ ...inventoryLayout.slots, noRowsOverlay: () => <EmptyRows text="No installed application instances match this scope." /> }}
             sx={{ border: 0, height: "100%" }}
           />
         )}
         {pane === "events" && (
           <DataGridPro
+            key={eventLayout.key}
+            {...eventLayout.gridProps}
+            slotProps={eventLayout.slotProps}
             rows={eventRows}
-            columns={eventColumns}
+            columns={eventGridColumns}
             loading={loading}
             rowCount={eventCount}
             pagination
@@ -1048,14 +1139,17 @@ export default function InstalledApplicationsView({
             disableRowSelectionOnClick
             pinnedColumns={{ left: ["timestamp_ms"], right: ["actions"] }}
             onRowDoubleClick={({ row }) => showDetails({ pane: "events", row })}
-            slots={{ noRowsOverlay: () => <EmptyRows text="No installation events match this scope." /> }}
+            slots={{ ...eventLayout.slots, noRowsOverlay: () => <EmptyRows text="No installation events match this scope." /> }}
             sx={{ border: 0, height: "100%" }}
           />
         )}
         {pane === "observations" && (
           <DataGridPro
+            key={observationLayout.key}
+            {...observationLayout.gridProps}
+            slotProps={observationLayout.slotProps}
             rows={observationRows}
-            columns={observationColumns}
+            columns={observationGridColumns}
             loading={loading}
             rowCount={observationCount}
             pagination
@@ -1072,7 +1166,7 @@ export default function InstalledApplicationsView({
             disableRowSelectionOnClick
             pinnedColumns={{ left: ["display_name"], right: ["actions"] }}
             onRowDoubleClick={({ row }) => showDetails({ pane: "observations", row })}
-            slots={{ noRowsOverlay: () => <EmptyRows text="No application observations match this scope." /> }}
+            slots={{ ...observationLayout.slots, noRowsOverlay: () => <EmptyRows text="No application observations match this scope." /> }}
             sx={{ border: 0, height: "100%" }}
           />
         )}

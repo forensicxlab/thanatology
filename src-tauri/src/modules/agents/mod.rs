@@ -1,4 +1,7 @@
+pub mod auth;
 pub mod manager;
+pub mod models;
+pub mod report;
 pub mod runtime;
 pub mod specialists;
 pub mod supervisor;
@@ -44,6 +47,10 @@ async fn open_pool(app: &AppHandle, db_path_or_url: &str) -> Result<SqlitePool, 
 }
 
 #[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Preserves the existing Tauri command payload"
+)]
 pub async fn investigate_with_agent(
     app: AppHandle,
     evidence_db_path: String,
@@ -54,42 +61,22 @@ pub async fn investigate_with_agent(
     ai_model: String,
     ai_api_key: String,
 ) -> Result<supervisor::Report, String> {
-    // 1. Connect to the evidence database
-    let evidence_pool = open_pool(&app, &evidence_db_path)
-        .await
-        .map_err(|e| format!("Failed to open evidence db for agent: {}", e))?;
-
-    // 2. Initialize AgentManager
-    let manager = manager::AgentManager::new();
-
-    // 3. Build Configuration
-    let config = manager::AgentConfig {
-        provider: ai_provider,
-        endpoint: ai_endpoint,
-        model: ai_model,
-        api_key: ai_api_key,
-    };
-
-    // 4. Run the investigation via dynamic dispatch internally
-    use sqlx::Row;
-    let evidence_row = sqlx::query("SELECT id FROM evidence LIMIT 1")
-        .fetch_one(&evidence_pool)
-        .await
-        .map_err(|e| format!("Failed to read evidence ID: {}", e))?;
-    let evidence_id: i64 = evidence_row.get(0);
-
-    let report = manager
-        .execute_investigation(
-            &config,
-            instruction,
-            history,
-            evidence_pool,
-            app,
-            evidence_id,
-        )
-        .await?;
-
-    Ok(report)
+    let _update_work = crate::modules::th_updater::begin_work(&app, "AI investigation")?;
+    // This compatibility entry point has no investigator decision channel. Never
+    // route it through the former autonomous supervisor and bypass shared policy.
+    let _ = (
+        evidence_db_path,
+        instruction,
+        history,
+        ai_provider,
+        ai_endpoint,
+        ai_model,
+        ai_api_key,
+    );
+    Ok(supervisor::Report {
+        summary: "Investigator decision required. Open the Exhume Agent workspace for this evidence, complete the case brief, and approve an investigation step. No evidence tools or model requests were run through this legacy entry point.".into(),
+        findings: Vec::new(),
+    })
 }
 
 #[derive(Serialize, Deserialize, sqlx::FromRow)]

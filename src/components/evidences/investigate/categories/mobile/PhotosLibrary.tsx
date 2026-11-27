@@ -20,6 +20,10 @@ import { IosPhotoAssetRow } from "../../../../../dbutils/types";
 import { useTimeFilter } from "../../../../../store/timeFilterStore";
 import { unixToISO8601UTCString } from "../../../common/UnixToUTC";
 import TimeFilterBanner from "../../TimeFilterBanner";
+import { usePersistedViewState } from "../../../../../store/viewStateStore";
+
+const sanitizePage = (stored: unknown) =>
+  typeof stored === "number" && Number.isInteger(stored) && stored >= 0 ? stored : undefined;
 
 interface PhotosLibraryProps {
   evidenceId: number;
@@ -75,15 +79,23 @@ export default function PhotosLibrary({ evidenceId, partitionId }: PhotosLibrary
   const [entries, setEntries] = React.useState<LibraryEntry[]>([]);
   const [missingInPage, setMissingInPage] = React.useState(0);
   const [rowCount, setRowCount] = React.useState(0);
-  const [page, setPage] = React.useState(0);
+  const viewScope = React.useMemo(
+    () => ({ evidenceId, partitionId, viewId: "media.library" }),
+    [evidenceId, partitionId],
+  );
+  const [page, setPage] = usePersistedViewState(viewScope, "page", 0, sanitizePage);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
 
-  // A new evidence, partition or time window restarts paging.
+  // A new time window restarts paging; a remount keeps the remembered page.
+  const timeWindowKey = `${start}:${end}`;
+  const previousTimeWindowKey = React.useRef(timeWindowKey);
   React.useEffect(() => {
+    if (previousTimeWindowKey.current === timeWindowKey) return;
+    previousTimeWindowKey.current = timeWindowKey;
     setPage(0);
-  }, [evidenceId, partitionId, start, end]);
+  }, [timeWindowKey, setPage]);
 
   React.useEffect(() => {
     let alive = true;

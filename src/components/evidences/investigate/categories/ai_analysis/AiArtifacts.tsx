@@ -28,6 +28,23 @@ import {
     useTimeFilterStore,
 } from "../../../../../store/timeFilterStore";
 import TimeFilterBanner from "../../TimeFilterBanner";
+import { FilteredBar, usePersistentDataGrid } from "../common/persistentGrid";
+
+const DEFAULT_VISIBILITY = {
+    permissions: false,
+    group: false,
+    modified: false,
+    accessed: false,
+};
+
+const AUTOSIZE_COLS = [
+    "score",
+    "description",
+    "artifact_name",
+    "identifier",
+    "absolute_path",
+    "actions",
+];
 
 interface AiArtifactsProps {
     evidenceId: number;
@@ -111,31 +128,35 @@ const AiArtifacts: React.FC<AiArtifactsProps> = ({
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
-    const [paginationModel, setPaginationModel] = useState({
-        page: 0,
-        pageSize: 25,
+    const grid = usePersistentDataGrid({
+        evidenceId,
+        partitionId,
+        viewId: "ai-analysis",
+        defaultVisibility: DEFAULT_VISIBILITY,
+        defaultPagination: { page: 0, pageSize: 25 },
     });
+    const { filterModel, paginationModel } = grid;
+    const setPaginationModel = grid.gridProps.onPaginationModelChange!;
+    const layoutRef = React.useRef(grid.layout);
+    layoutRef.current = grid.layout;
 
-    const [filterModel, setFilterModel] = useState<any>({
-        items: [],
-    });
-
-    const AUTOSIZE_COLS = [
-        "score",
-        "description",
-        "artifact_name",
-        "identifier",
-        "absolute_path",
-        "actions",
-    ];
-
+    // Columns the investigator resized or hid keep their layout.
     const runAutosize = React.useCallback(() => {
-        apiRef.current?.autosizeColumns({
-            columns: AUTOSIZE_COLS,
-            includeHeaders: true,
-            includeOutliers: true,
-            disableColumnVirtualization: true,
-        });
+        const layout = layoutRef.current;
+        const columns = AUTOSIZE_COLS.filter(
+            (field) =>
+                layout.columnVisibilityModel[field] !== false &&
+                !layout.userSizedFields.has(field),
+        );
+        if (columns.length === 0) return;
+        void layout.autosize(() =>
+            apiRef.current?.autosizeColumns({
+                columns,
+                includeHeaders: true,
+                includeOutliers: true,
+                disableColumnVirtualization: true,
+            }),
+        );
     }, [apiRef]);
 
     useEffect(() => {
@@ -184,7 +205,7 @@ const AiArtifacts: React.FC<AiArtifactsProps> = ({
                 partitionId,
                 offset,
                 pageSize,
-                filterModel,
+                filterModel as any,
                 timeScope,
             );
 
@@ -222,12 +243,18 @@ const AiArtifacts: React.FC<AiArtifactsProps> = ({
         return () => clearInterval(timer);
     }, [isProcessing, loadArtifacts]);
 
+    // A new time window restarts at the first page (filter changes are handled
+    // by the grid); a remount keeps the remembered page.
+    const timeScopeKey = JSON.stringify(timeScope ?? null);
+    const previousTimeScopeKey = React.useRef(timeScopeKey);
     useEffect(() => {
-        setPaginationModel((prev) => ({ ...prev, page: 0 }));
-    }, [filterModel, timeScope]);
+        if (previousTimeScopeKey.current === timeScopeKey) return;
+        previousTimeScopeKey.current = timeScopeKey;
+        setPaginationModel({ page: 0, pageSize: paginationModel.pageSize });
+    }, [timeScopeKey, paginationModel.pageSize, setPaginationModel]);
 
     /* Columns */
-    const columns: GridColDef[] = useMemo(
+    const baseColumns: GridColDef[] = useMemo(
         () => [
             {
                 field: "score",
@@ -286,6 +313,10 @@ const AiArtifacts: React.FC<AiArtifactsProps> = ({
         ],
         [evidenceId, partitionId],
     );
+    const columns = useMemo(
+        () => grid.layout.applyLayout(baseColumns),
+        [baseColumns, grid.layout.applyLayout],
+    );
 
     const getDetailPanelContent = useCallback(
         ({ row }: GridRowParams<any>) => (
@@ -333,8 +364,11 @@ const AiArtifacts: React.FC<AiArtifactsProps> = ({
                     <LinearProgress sx={{ mt: 0.75, borderRadius: 1 }} />
                 </Alert>
             )}
+            <FilteredBar active={grid.filtered} onClear={grid.clearFilters} />
             <DataGridPro
+                key={grid.layout.key}
                 apiRef={apiRef}
+                {...grid.gridProps}
                 density="compact"
                 columns={columns}
                 rows={rows}
@@ -345,26 +379,14 @@ const AiArtifacts: React.FC<AiArtifactsProps> = ({
                 disableRowSelectionOnClick
                 pagination
                 paginationMode="server"
-                paginationModel={paginationModel}
-                onPaginationModelChange={setPaginationModel}
                 filterMode="server"
-                filterModel={filterModel}
-                onFilterModelChange={setFilterModel}
                 rowCount={rowCount}
                 pageSizeOptions={[25, 50, 100]}
-                slots={{ noRowsOverlay: NoRowsOverlay }}
+                slots={{ ...grid.gridProps.slots, noRowsOverlay: NoRowsOverlay }}
                 getDetailPanelContent={getDetailPanelContent}
                 getDetailPanelHeight={getDetailPanelHeight}
                 initialState={{
                     pinnedColumns: { left: [GRID_DETAIL_PANEL_TOGGLE_FIELD] },
-                    columns: {
-                        columnVisibilityModel: {
-                            permissions: false,
-                            group: false,
-                            modified: false,
-                            accessed: false,
-                        },
-                    },
                 }}
                 sx={{
                     "& .MuiDataGrid-detailPanel": {

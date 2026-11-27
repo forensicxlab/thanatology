@@ -4,7 +4,6 @@ import {
   DataGridPro,
   GRID_DETAIL_PANEL_TOGGLE_FIELD,
   GridColDef,
-  GridPaginationModel,
   GridRowParams,
   GridSortModel,
 } from "@mui/x-data-grid-pro";
@@ -34,6 +33,14 @@ import type {
 } from "../../../../../dbutils/types";
 import { useTimeFilter } from "../../../../../store/timeFilterStore";
 import TimeFilterBanner from "../../TimeFilterBanner";
+import { usePersistedViewState } from "../../../../../store/viewStateStore";
+import {
+  FilteredChip,
+  sanitizeSortModel,
+  useGridViewIds,
+  usePersistedPagination,
+  usePersistentColumns,
+} from "../common/persistentGrid";
 import {
   formatBytes,
   IosJsonDetailPanel,
@@ -51,6 +58,9 @@ export interface BrowserHistoryGridProps {
 }
 
 const PAGE_SIZE_OPTIONS = [25, 50, 100];
+const sanitizeText = (stored: unknown) => (typeof stored === "string" ? stored : undefined);
+const sanitizeTab = (stored: unknown): BrowserActivityTab | undefined =>
+  stored === "visits" || stored === "sites" || stored === "downloads" ? stored : undefined;
 
 function defaultSort(tab: BrowserActivityTab): GridSortModel {
   switch (tab) {
@@ -257,27 +267,49 @@ export default function BrowserHistoryGrid({
   tag = "Safari",
 }: BrowserHistoryGridProps) {
   const { start, end } = useTimeFilter();
-  const [activeTab, setActiveTab] = React.useState<BrowserActivityTab>("visits");
+  const ids = useGridViewIds("browser", "browser");
+  const viewScope = React.useMemo(
+    () => ({ evidenceId, partitionId, viewId: ids.stateId }),
+    [evidenceId, ids.stateId, partitionId],
+  );
+  const [activeTab, setActiveTab] = usePersistedViewState<BrowserActivityTab>(
+    viewScope,
+    "tab",
+    "visits",
+    sanitizeTab,
+  );
+  // Visits, sites and downloads show different columns.
+  const layout = usePersistentColumns(`${ids.layoutId}.${activeTab}`);
   const [rows, setRows] = React.useState<BrowserActivityRow[]>([]);
   const [rowCount, setRowCount] = React.useState(0);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
-  const [search, setSearch] = React.useState("");
-  const [querySearch, setQuerySearch] = React.useState("");
-  const [paginationModel, setPaginationModel] = React.useState<GridPaginationModel>({
+  const [search, setSearch] = usePersistedViewState(viewScope, "search", "", sanitizeText);
+  const [querySearch, setQuerySearch] = React.useState(() => search.trim());
+  const [paginationModel, setPaginationModel] = usePersistedPagination(viewScope, {
     page: 0,
     pageSize: PAGE_SIZE_OPTIONS[0],
   });
-  const [sortModel, setSortModel] = React.useState<GridSortModel>(defaultSort("visits"));
+  const [sortModel, setSortModel] = usePersistedViewState<GridSortModel>(
+    viewScope,
+    "sortModel",
+    () => defaultSort(activeTab),
+    sanitizeSortModel,
+  );
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => setQuerySearch(search.trim()), 250);
     return () => window.clearTimeout(timer);
   }, [search]);
 
+  // A new search or time window restarts paging; a remount keeps the page.
+  const pagingScopeKey = JSON.stringify([tag, querySearch, start, end]);
+  const previousPagingScopeKey = React.useRef(pagingScopeKey);
   React.useEffect(() => {
-    setPaginationModel((current) => ({ ...current, page: 0 }));
-  }, [evidenceId, partitionId, tag, querySearch, start, end]);
+    if (previousPagingScopeKey.current === pagingScopeKey) return;
+    previousPagingScopeKey.current = pagingScopeKey;
+    setPaginationModel({ page: 0, pageSize: paginationModel.pageSize });
+  }, [pagingScopeKey, paginationModel.pageSize, setPaginationModel]);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -335,7 +367,11 @@ export default function BrowserHistoryGrid({
     end,
   ]);
 
-  const columns = React.useMemo(() => columnsFor(activeTab), [activeTab]);
+  const baseColumns = React.useMemo(() => columnsFor(activeTab), [activeTab]);
+  const columns = React.useMemo(
+    () => layout.applyLayout(baseColumns),
+    [baseColumns, layout.applyLayout],
+  );
   const primaryColumn =
     activeTab === "sites" ? "last_visit_ms" : activeTab === "downloads" ? "start_ms" : "ts";
 
@@ -343,7 +379,7 @@ export default function BrowserHistoryGrid({
     setActiveTab(next);
     setRows([]);
     setRowCount(0);
-    setPaginationModel((current) => ({ ...current, page: 0 }));
+    setPaginationModel({ page: 0, pageSize: paginationModel.pageSize });
     setSortModel(defaultSort(next));
   };
 
@@ -369,6 +405,14 @@ export default function BrowserHistoryGrid({
         </Tabs>
         <Box sx={{ flexGrow: 1 }} />
         <Chip size="small" label={tag} />
+        <FilteredChip
+          active={search.trim() !== ""}
+          onClear={() => {
+            setSearch("");
+            setQuerySearch("");
+            setPaginationModel({ page: 0, pageSize: paginationModel.pageSize });
+          }}
+        />
         <TextField
           size="small"
           value={search}
@@ -408,7 +452,8 @@ export default function BrowserHistoryGrid({
 
       <Box sx={{ flexGrow: 1, minHeight: 0 }}>
         <DataGridPro
-          key={activeTab}
+          key={`${activeTab}:${layout.key}`}
+          {...layout.gridProps}
           rows={rows}
           columns={columns}
           getRowId={(row) => row.id}
@@ -425,7 +470,7 @@ export default function BrowserHistoryGrid({
           sortModel={sortModel}
           onSortModelChange={(model) => {
             setSortModel(model);
-            setPaginationModel((current) => ({ ...current, page: 0 }));
+            setPaginationModel({ page: 0, pageSize: paginationModel.pageSize });
           }}
           disableColumnFilter
           disableRowSelectionOnClick
@@ -434,7 +479,9 @@ export default function BrowserHistoryGrid({
             <IosJsonDetailPanel jsonRaw={params.row.json} />
           )}
           getDetailPanelHeight={() => 420}
+          slotProps={layout.slotProps}
           slots={{
+            ...layout.slots,
             noRowsOverlay: () => (
               <Stack sx={{ height: "100%", alignItems: "center", justifyContent: "center" }}>
                 <Typography variant="body2" color="text.secondary">

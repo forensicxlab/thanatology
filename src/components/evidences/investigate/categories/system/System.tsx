@@ -73,6 +73,7 @@ const System: React.FC<SystemProps> = ({ evidenceId, partitionId }) => {
     <CategoryTagWorkspace<ArtifactTagDescriptor>
       evidenceId={evidenceId}
       partitionId={partitionId}
+      viewKey="system"
       workspaceLabel="System artifacts"
       loadItems={loadSystemGroups}
       viewsForItem={viewsForItem}

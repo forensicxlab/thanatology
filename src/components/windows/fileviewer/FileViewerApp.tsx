@@ -1,6 +1,7 @@
 // FileViewer.tsx
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Badge,
   Box,
   Button,
   CircularProgress,
@@ -18,6 +19,7 @@ import {
   Typography,
 } from "@mui/material";
 import { DataGridPro, GridColDef } from "@mui/x-data-grid-pro";
+import LocalOfferOutlinedIcon from "@mui/icons-material/LocalOfferOutlined";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { save } from "@tauri-apps/plugin-dialog";
@@ -44,6 +46,11 @@ import {
   getEvidence,
 } from "../../../dbutils/sqlite";
 import { WindowTitlebar } from "../shared/WindowTitlebar";
+import {
+  fileAnnotationTarget,
+  getItemAnnotations,
+} from "../../../dbutils/annotations";
+import AnnotationPanel from "../../evidences/annotations/AnnotationPanel";
 
 type ViewerTab =
   | "raw"
@@ -133,6 +140,43 @@ const FileViewer: React.FC = () => {
     () => parseApfsFileMetadata(indexedMetadata),
     [indexedMetadata],
   );
+
+  // Tags and comments apply to indexed files only.
+  const [annotationsOpen, setAnnotationsOpen] = useState(false);
+  const [annotationCount, setAnnotationCount] = useState(0);
+  const [annotationRevision, setAnnotationRevision] = useState(0);
+  const annotationTarget = useMemo(
+    () =>
+      file && file.evidenceId > 0 && file.partitionId > 0 && file.fileId > 0
+        ? fileAnnotationTarget(file.evidenceId, file.partitionId, {
+            id: file.fileId,
+            identifier: file.Identifier,
+            absolute_path: file.path,
+            size: file.fileSize,
+          })
+        : null,
+    [file],
+  );
+
+  useEffect(() => {
+    if (!annotationTarget) {
+      setAnnotationCount(0);
+      return;
+    }
+    let cancelled = false;
+    getItemAnnotations(annotationTarget)
+      .then((annotations) => {
+        if (!cancelled) {
+          setAnnotationCount(annotations.tags.length + annotations.comments.length);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setAnnotationCount(0);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [annotationTarget, annotationRevision]);
   const hasApfsMetadata = apfsMetadata.state === "apfs";
 
   async function hydratePayload(
@@ -472,6 +516,19 @@ const FileViewer: React.FC = () => {
           <Button size="small" variant="outlined" onClick={handleHash}>
             Compute Hash
           </Button>
+          <Button
+            size="small"
+            variant={annotationsOpen ? "contained" : "outlined"}
+            disabled={!annotationTarget}
+            onClick={() => setAnnotationsOpen((open) => !open)}
+            startIcon={
+              <Badge badgeContent={annotationCount} color="primary" max={99}>
+                <LocalOfferOutlinedIcon fontSize="small" />
+              </Badge>
+            }
+          >
+            Tags & comments
+          </Button>
         </Toolbar>
       </Paper>
       {/* Main content row */}
@@ -706,6 +763,39 @@ const FileViewer: React.FC = () => {
             )}
           </Box>
         </Box>
+        {annotationsOpen && annotationTarget && (
+          <Paper
+            square
+            elevation={0}
+            sx={{
+              width: 360,
+              flexShrink: 0,
+              minHeight: 0,
+              overflow: "auto",
+              borderLeft: 1,
+              borderColor: "divider",
+              p: 1.5,
+            }}
+          >
+            <Typography variant="subtitle2">Tags & comments</Typography>
+            <Typography
+              variant="caption"
+              sx={{
+                display: "block",
+                mb: 1,
+                color: "text.secondary",
+                fontFamily: "monospace",
+                wordBreak: "break-all",
+              }}
+            >
+              {annotationTarget.label}
+            </Typography>
+            <AnnotationPanel
+              target={annotationTarget}
+              onChanged={() => setAnnotationRevision((revision) => revision + 1)}
+            />
+          </Paper>
+        )}
       </Box>
       <Dialog
         open={hashOpen}

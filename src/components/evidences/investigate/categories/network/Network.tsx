@@ -70,6 +70,7 @@ const Network: React.FC<NetworkProps> = ({ evidenceId, partitionId }) => {
     <CategoryTagWorkspace<ArtifactTagDescriptor>
       evidenceId={evidenceId}
       partitionId={partitionId}
+      viewKey="network"
       workspaceLabel="Network artifacts"
       loadItems={loadNetworkGroups}
       viewsForItem={viewsForItem}

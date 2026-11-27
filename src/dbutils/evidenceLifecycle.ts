@@ -2,9 +2,10 @@ import { invoke } from "@tauri-apps/api/core";
 
 import { closeEvidenceDb } from "./db";
 import type { Evidence } from "./types";
+import { purgeEvidenceViews } from "../store/viewStateStore";
 
 export type CancelEvidenceProcessingResult = {
-  outcome: "stopped" | "resetToNotProcessed";
+  outcome: "stopped" | "resetToNotProcessed" | "recoveryStopped";
   status: number;
 };
 
@@ -31,14 +32,19 @@ export async function cancelEvidenceProcessing(
   evidenceId: number,
 ): Promise<CancelEvidenceProcessingResult> {
   await closeEvidenceDb(evidenceId);
-  return invoke<CancelEvidenceProcessingResult>("cancel_processing", {
+  const result = await invoke<CancelEvidenceProcessingResult>("cancel_processing", {
     evidenceId,
   });
+  // Only the stale-state cleanup deletes the analysis database; a live stop
+  // keeps the partial results, so their remembered views stay valid.
+  if (result.outcome === "resetToNotProcessed") purgeEvidenceViews(evidenceId);
+  return result;
 }
 
 export async function restartEvidenceProcessing(evidenceId: number): Promise<void> {
   await closeEvidenceDb(evidenceId);
   await invoke("reset_evidence", { evidenceId });
+  purgeEvidenceViews(evidenceId);
 }
 
 export async function relinkEvidenceSourceAndReset(
@@ -48,10 +54,12 @@ export async function relinkEvidenceSourceAndReset(
   // Release the renderer handle before the backend atomically validates the
   // new source, removes generated analysis, and commits the new path/status.
   await closeEvidenceDb(evidenceId);
-  return invoke<RelinkEvidenceSourceResult>(
+  const result = await invoke<RelinkEvidenceSourceResult>(
     "relink_evidence_source_and_reset",
     { evidenceId, newPath },
   );
+  purgeEvidenceViews(evidenceId);
+  return result;
 }
 
 export async function getEvidenceSourceStatus(

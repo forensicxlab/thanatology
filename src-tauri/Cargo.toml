@@ -1,6 +1,6 @@
 [package]
 name = "thanatology"
-version = "26.1.0"
+version = "26.1.1"
 description = "The Thanatology Desktop Application"
 authors = ["k1nd0ne"]
 edition = "2021"
@@ -15,6 +15,9 @@ publish = false
 name = "thanatology_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+sqlcipher-vendored-openssl = ["exhume_artefacts/sqlcipher-vendored-openssl", "exhume_indexer/sqlcipher-vendored-openssl"]
+
 [build-dependencies]
 tauri-build = { version = "=2.6.3", features = [] }
 
@@ -27,14 +30,15 @@ serde_yaml = "0.9"
 tauri-plugin-sql = { version = "=2.4.1", features = ["sqlite"] }
 tauri-plugin-dialog = "=2.7.3"
 
-exhume_body = "=0.5.7"
-exhume_partitions = "=0.3.12"
-exhume_lvm = "=0.1.11"
-exhume_filesystem = "=0.5.5"
-exhume_artefacts = "=0.3.3"
-exhume_indexer = "=0.2.3"
-exhume_memory = { version = "=0.1.4", git = "https://github.com/forensicxlab/exhume_memory", rev = "23fe495884dcb0013b54560dde0004c336c4e267" }
-exhume_agent = { version = "=0.1.4", default-features = false }
+# Released Exhume dependencies; local development sources are patched below.
+exhume_body = "=0.7.0"
+exhume_partitions = "=0.5.0"
+exhume_lvm = "=0.3.0"
+exhume_filesystem = "=0.7.1"
+exhume_artefacts = { version = "=0.6.1", features = ["sqlcipher"] }
+exhume_indexer = { version = "=0.7.0", features = ["sqlcipher"] }
+exhume_memory = { version = "=0.1.6", git = "https://github.com/forensicxlab/exhume_memory", rev = "845e25bfdc4e0c92144e2090c2a77e09aa08a72d" }
+exhume_agent = { version = "=0.4.1", default-features = false }
 env_logger = "0.10"
 log = "0.4"
 file_type = "0.8.8"
@@ -47,7 +51,8 @@ sqlx = { version = "0.8", default-features = false, features = [
     "regexp",
 ] }
 futures = "0.3.31"
-tauri-plugin-mcp-bridge = "=0.11.2"
+# Newer bridge releases require Tauri 2.12; keep this aligned with Tauri above.
+tauri-plugin-mcp-bridge = "=0.13.0"
 tauri-plugin-shell = "=2.3.6"
 tauri-plugin-pty = "=0.1.1"
 tauri-plugin-os = "=2.3.2"
@@ -67,5 +72,35 @@ plist = { version = "=1.7.0", features = ["enable_unstable_features_that_may_bre
 fs2 = "0.4.3"
 zip = { version = "=7.2.0", default-features = false, features = ["deflate"] }
 
+[target.'cfg(windows)'.dependencies]
+# Native Windows builds always include SQLCipher's crypto provider.
+exhume_artefacts = { version = "=0.6.1", features = ["sqlcipher-vendored-openssl"] }
+exhume_indexer = { version = "=0.7.0", features = ["sqlcipher-vendored-openssl"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sys-locale = "0.3"
+
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+tauri-plugin-updater = "=2.10.1"
+
 [dev-dependencies]
 tempfile = "3.26.0"
+
+[patch.crates-io]
+# Local development uses the checked-out Exhume stack behind the released pins.
+# This separate workspace does not inherit Exhume's patches.
+exhume_body = { path = "../../exhume/members/exhume_body" }
+exhume_filesystem = { path = "../../exhume/members/exhume_filesystem" }
+exhume_apfs = { path = "../../exhume/members/exhume_apfs" }
+exhume_ntfs = { path = "../../exhume/members/exhume_ntfs" }
+exhume_extfs = { path = "../../exhume/members/exhume_extfs" }
+exhume_exfat = { path = "../../exhume/members/exhume_exfat" }
+exhume_lvm = { path = "../../exhume/members/exhume_lvm" }
+exhume_artefacts = { path = "../../exhume/members/exhume_artefacts" }
+exhume_indexer = { path = "../../exhume/members/exhume_indexer" }
+exhume_partitions = { path = "../../exhume/members/exhume_partitions" }
+
+exhume_agent = { path = "../../exhume/members/exhume_agent" }

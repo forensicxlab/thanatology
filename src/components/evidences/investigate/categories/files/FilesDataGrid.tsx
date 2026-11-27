@@ -1,4 +1,3 @@
-// FilesDataGrid.tsx (only the relevant edits shown)
 import * as React from "react";
 import * as ReactDOM from "react-dom";
 import {
@@ -9,11 +8,21 @@ import {
   useGridApiRef,
   GridFilterModel,
   GridCellParams,
+  type GridPaginationModel,
 } from "@mui/x-data-grid-pro";
 import VisibilityIcon from "@mui/icons-material/Visibility";
+import LocalOfferOutlinedIcon from "@mui/icons-material/LocalOfferOutlined";
 import { InfoOutlined } from "@mui/icons-material";
+import {
+  fileAnnotationTarget,
+  fileLocator,
+  getAnnotationBadges,
+} from "../../../../../dbutils/annotations";
+import type { AnnotationBadge, AnnotationTarget } from "../../../../../dbutils/types";
+import AnnotationDialog from "../../../annotations/AnnotationDialog";
+import TagChips from "../../../annotations/TagChips";
 import UnixToISO8601UTC from "../../../common/UnixToUTC";
-import { getFiles } from "../../../../../dbutils/sqlite";
+import { ensureFileSearchIndex, getFiles } from "../../../../../dbutils/sqlite";
 import type { FileListingMode } from "../../../../../dbutils/sqlite";
 import { File, FileQueryScope } from "../../../../../dbutils/types";
 import { emitTo } from "@tauri-apps/api/event";
@@ -21,8 +30,10 @@ import { invoke } from "@tauri-apps/api/core";
 import type { TimelineFileFilter } from "../../../../../dbutils/sqlite";
 import type { TimestampType } from "../../../../../dbutils/types";
 import { useTimeFilter } from "../../../../../store/timeFilterStore";
-import { Alert, Chip, Tooltip } from "@mui/material";
+import { Alert, Button, Chip, CircularProgress, Tooltip } from "@mui/material";
 import TimeFilterBanner from "../../TimeFilterBanner";
+import { usePersistedViewState, type ViewScope } from "../../../../../store/viewStateStore";
+import { sanitizeSortModel, usePersistentColumns } from "../common/persistentGrid";
 
 interface FileDataGridProps {
   evidence_id: number;
@@ -38,6 +49,9 @@ interface FileDataGridProps {
   onClearTimelineFilter?: () => void;
   scope?: FileQueryScope;
   listingMode?: FileListingMode;
+  /** Remembered filters are active; used to explain an empty single-file scope. */
+  filtersActive?: boolean;
+  onClearFilters?: () => void;
   /**
    * true (default): autoPageSize + height:100% mode — requires a parent with a concrete pixel height (e.g. FilesExplorer).
    * false: fixed pageSizeOptions + natural height mode — safe inside scroll containers (e.g. Timeliner).
@@ -46,6 +60,43 @@ interface FileDataGridProps {
 }
 
 const pageSizeDefault = 20;
+
+/** Timestamps and ownership are one click away in the Columns panel. */
+const FILES_DEFAULT_VISIBILITY = {
+  permissions: false,
+  group: false,
+  owner: false,
+  created: false,
+  modified: false,
+  accessed: false,
+};
+
+const AUTOSIZED_FIELDS = [
+  "sig_mime",
+  "permissions",
+  "group",
+  "owner",
+  "created",
+  "modified",
+  "accessed",
+  "size",
+  "actions",
+];
+
+/** The page belongs to the folder or file it was taken in. */
+type StoredPage = GridPaginationModel & { scopeKey: string };
+
+function sanitizeStoredPage(stored: unknown): StoredPage | undefined {
+  const value = stored as StoredPage | null;
+  return value &&
+    typeof value.scopeKey === "string" &&
+    Number.isInteger(value.page) &&
+    value.page >= 0 &&
+    Number.isInteger(value.pageSize) &&
+    value.pageSize > 0
+    ? value
+    : undefined;
+}
 
 const FileDataGrid: React.FC<FileDataGridProps> = ({
   evidence_id,
@@ -59,6 +110,8 @@ const FileDataGrid: React.FC<FileDataGridProps> = ({
   onClearTimelineFilter,
   scope,
   listingMode,
+  filtersActive = false,
+  onClearFilters,
   autoSize = true,
 }) => {
   const onRowsLoadedRef = React.useRef(onRowsLoaded);
@@ -81,16 +134,86 @@ const FileDataGrid: React.FC<FileDataGridProps> = ({
     return { start: gStart, end: gEnd, types };
   }, [timelineFilter, gStart, gEnd, fileTimeField]);
 
+  const viewScope = React.useMemo<ViewScope>(
+    () => ({ evidenceId: evidence_id, partitionId: partition_id, viewId: "files" }),
+    [evidence_id, partition_id],
+  );
+  const columnLayout = usePersistentColumns("files", FILES_DEFAULT_VISIBILITY);
+  const columnLayoutRef = React.useRef(columnLayout);
+  columnLayoutRef.current = columnLayout;
+  const [sortModel, setSortModel] = usePersistedViewState(
+    viewScope,
+    "sortModel",
+    [],
+    sanitizeSortModel,
+  );
+
   const [rows, setRows] = React.useState<File[]>([]);
   const [rowCount, setRowCount] = React.useState(0);
+  const [hasLoaded, setHasLoaded] = React.useState(false);
   const [isLoading, setIsLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
-  const [paginationModel, setPaginationModel] = React.useState({
-    page: 0,
-    pageSize: pageSizeDefault,
-  });
+  const [isBuildingIndex, setIsBuildingIndex] = React.useState(false);
+  const [indexError, setIndexError] = React.useState<string | null>(null);
+  // Page changes keep the same filters; reuse their count instead of
+  // re-counting the whole result set.
+  const countCache = React.useRef<{ key: string; count: number } | null>(null);
+  const [badges, setBadges] = React.useState<Map<string, AnnotationBadge>>(new Map());
+  const [annotationTarget, setAnnotationTarget] = React.useState<AnnotationTarget | null>(null);
+  const badgeSequence = React.useRef(0);
 
-  const columns = React.useMemo<GridColDef[]>(
+  const refreshBadges = React.useCallback(
+    async (pageRows: File[]) => {
+      const sequence = ++badgeSequence.current;
+      try {
+        const next = await getAnnotationBadges(
+          evidence_id,
+          partition_id,
+          "file",
+          pageRows.map((row) => fileLocator(row.identifier, row.absolute_path)),
+        );
+        if (badgeSequence.current === sequence) setBadges(next);
+      } catch (cause) {
+        // Annotation badges are informative only; the listing stays usable.
+        console.warn("Failed to load file tags", cause);
+      }
+    },
+    [evidence_id, partition_id],
+  );
+  const scopeKey = JSON.stringify(scope ?? { kind: "root" });
+  const [storedPage, setStoredPage] = usePersistedViewState<StoredPage>(
+    viewScope,
+    "pagination",
+    { scopeKey, page: 0, pageSize: pageSizeDefault },
+    sanitizeStoredPage,
+  );
+  const paginationModel = React.useMemo<GridPaginationModel>(
+    () =>
+      storedPage.scopeKey === scopeKey
+        ? { page: storedPage.page, pageSize: storedPage.pageSize }
+        : { page: 0, pageSize: storedPage.pageSize },
+    [scopeKey, storedPage],
+  );
+  // A page-size change (autoPageSize follows the window) keeps the first row.
+  const setPaginationModel = React.useCallback(
+    (model: GridPaginationModel) => {
+      setStoredPage((previous) => {
+        const current =
+          previous.scopeKey === scopeKey ? previous : { ...previous, page: 0 };
+        const next =
+          model.pageSize !== current.pageSize && model.page === current.page
+            ? {
+                page: Math.floor((current.page * current.pageSize) / model.pageSize),
+                pageSize: model.pageSize,
+              }
+            : model;
+        return { scopeKey, page: next.page, pageSize: next.pageSize };
+      });
+    },
+    [scopeKey, setStoredPage],
+  );
+
+  const baseColumns = React.useMemo<GridColDef[]>(
     () => [
       {
         field: "identifier",
@@ -158,10 +281,36 @@ const FileDataGrid: React.FC<FileDataGridProps> = ({
       },
       { field: "size", headerName: "Size (B)", type: "number", minWidth: 110 },
       {
+        field: "tags",
+        headerName: "Tags",
+        minWidth: 150,
+        sortable: false,
+        filterable: false,
+        renderCell: ({ row }: GridRenderCellParams<File>) => {
+          const badge = badges.get(fileLocator(row.identifier, row.absolute_path));
+          return badge ? (
+            <TagChips tags={badge.tags} commentCount={badge.commentCount} max={2} />
+          ) : null;
+        },
+      },
+      {
         field: "actions",
         type: "actions",
         headerName: "Action",
         getActions: ({ row }) => [
+          <GridActionsCellItem
+            key="annotate"
+            icon={
+              <Tooltip title="Tags & comments">
+                <LocalOfferOutlinedIcon fontSize="small" />
+              </Tooltip>
+            }
+            label="Tags & comments"
+            onClick={() =>
+              setAnnotationTarget(fileAnnotationTarget(evidence_id, partition_id, row))
+            }
+            showInMenu={false}
+          />,
           <GridActionsCellItem
             key="view"
             icon={<VisibilityIcon />}
@@ -194,7 +343,11 @@ const FileDataGrid: React.FC<FileDataGridProps> = ({
         ],
       },
     ],
-    [evidence_id, partition_id],
+    [badges, evidence_id, partition_id],
+  );
+  const columns = React.useMemo(
+    () => columnLayout.applyLayout(baseColumns),
+    [baseColumns, columnLayout.applyLayout],
   );
 
   const fetchData = React.useCallback(async () => {
@@ -205,6 +358,36 @@ const FileDataGrid: React.FC<FileDataGridProps> = ({
     setIsLoading(true);
     setError(null);
     try {
+      // One-time index build for evidence processed before it existed. A
+      // failure only costs speed: the queries stay correct without it.
+      try {
+        await ensureFileSearchIndex(evidence_id, () => {
+          if (requestSequence.current === requestId) setIsBuildingIndex(true);
+        });
+        if (requestSequence.current === requestId) setIndexError(null);
+      } catch (cause) {
+        if (requestSequence.current === requestId) {
+          setIndexError(cause instanceof Error ? cause.message : String(cause));
+        }
+      } finally {
+        if (requestSequence.current === requestId) setIsBuildingIndex(false);
+      }
+      if (requestSequence.current !== requestId) return;
+
+      const countKey = JSON.stringify([
+        evidence_id,
+        partition_id,
+        filterModel?.items ?? [],
+        filterModel?.logicOperator ?? null,
+        filterModel?.quickFilterValues ?? [],
+        filterModel?.quickFilterLogicOperator ?? null,
+        effectiveTimelineFilter,
+        scope ?? null,
+        listingMode ?? null,
+      ]);
+      const knownRowCount =
+        countCache.current?.key === countKey ? countCache.current.count : null;
+
       const { rows: newRows, rowCount: total } = await getFiles(
         evidence_id,
         partition_id,
@@ -214,33 +397,45 @@ const FileDataGrid: React.FC<FileDataGridProps> = ({
         effectiveTimelineFilter ?? undefined,
         scope,
         listingMode,
+        { knownRowCount },
       );
       if (requestSequence.current !== requestId) return;
+      countCache.current = { key: countKey, count: total };
+
+      // A remembered page can lie beyond a result set that shrank.
+      if (newRows.length === 0 && total > 0 && offset >= total) {
+        setIsLoading(false);
+        setPaginationModel({ page: Math.max(0, Math.ceil(total / pageSize) - 1), pageSize });
+        return;
+      }
 
       ReactDOM.flushSync(() => {
         setIsLoading(false);
+        setHasLoaded(true);
         setRows(newRows);
         setRowCount(total);
       });
 
       onRowsLoadedRef.current?.(newRows);
+      void refreshBadges(newRows);
 
-      apiRef.current?.autosizeColumns({
-        columns: [
-          "sig_mime",
-          "permissions",
-          "group",
-          "owner",
-          "created",
-          "modified",
-          "accessed",
-          "size",
-          "actions",
-        ],
-        includeHeaders: true,
-        includeOutliers: true,
-        disableColumnVirtualization: true,
-      });
+      // Columns the investigator resized or hid keep their layout.
+      const layout = columnLayoutRef.current;
+      const autosizeFields = AUTOSIZED_FIELDS.filter(
+        (field) =>
+          layout.columnVisibilityModel[field] !== false &&
+          !layout.userSizedFields.has(field),
+      );
+      if (autosizeFields.length > 0) {
+        void layout.autosize(() =>
+          apiRef.current?.autosizeColumns({
+            columns: autosizeFields,
+            includeHeaders: true,
+            includeOutliers: true,
+            disableColumnVirtualization: true,
+          }),
+        );
+      }
     } catch (cause) {
       if (requestSequence.current !== requestId) return;
       setRows([]);
@@ -257,6 +452,8 @@ const FileDataGrid: React.FC<FileDataGridProps> = ({
     effectiveTimelineFilter,
     scope,
     listingMode,
+    refreshBadges,
+    setPaginationModel,
   ]);
 
   React.useEffect(() => {
@@ -266,9 +463,14 @@ const FileDataGrid: React.FC<FileDataGridProps> = ({
     };
   }, [fetchData]);
 
+  // A new time window restarts at the first page; a remount does not.
+  const timeWindowKey = JSON.stringify(effectiveTimelineFilter);
+  const previousTimeWindowKey = React.useRef(timeWindowKey);
   React.useEffect(() => {
-    setPaginationModel((prev) => ({ ...prev, page: 0 }));
-  }, [effectiveTimelineFilter]);
+    if (previousTimeWindowKey.current === timeWindowKey) return;
+    previousTimeWindowKey.current = timeWindowKey;
+    setPaginationModel({ page: 0, pageSize: paginationModel.pageSize });
+  }, [timeWindowKey, paginationModel.pageSize, setPaginationModel]);
 
   const handleCellClick = React.useCallback(
     (params: GridCellParams) => {
@@ -306,30 +508,66 @@ const FileDataGrid: React.FC<FileDataGridProps> = ({
           : {})}
         sx={{ px: 0, pt: 0, mb: 1, flexShrink: 0 }}
       />
+      {isBuildingIndex && (
+        <Alert
+          severity="info"
+          variant="outlined"
+          icon={<CircularProgress size={18} />}
+          sx={{ mb: 1, flexShrink: 0 }}
+        >
+          Building the file listing and search index for this evidence. This
+          happens once and can take a minute on large images.
+        </Alert>
+      )}
+      {indexError && !isBuildingIndex && (
+        <Alert severity="warning" variant="outlined" sx={{ mb: 1, flexShrink: 0 }}>
+          The file search index could not be built ({indexError}). Listing and
+          search still work but may be slow.
+        </Alert>
+      )}
       {error && (
         <Alert severity="error" variant="outlined" sx={{ mb: 1, flexShrink: 0 }}>
           Failed to load files: {error}
         </Alert>
       )}
+      {scope?.kind === "file" &&
+        filtersActive &&
+        hasLoaded &&
+        !isLoading &&
+        !error &&
+        rowCount === 0 && (
+          <Alert
+            severity="warning"
+            variant="outlined"
+            sx={{ mb: 1, flexShrink: 0 }}
+            action={
+              onClearFilters ? (
+                <Button color="inherit" size="small" onClick={onClearFilters}>
+                  Clear filters
+                </Button>
+              ) : undefined
+            }
+          >
+            Active filters or search hide this file.
+          </Alert>
+        )}
 
       <DataGridPro
+        key={columnLayout.key}
         apiRef={apiRef}
         rows={rows}
         columns={columns}
         loading={isLoading}
         rowCount={rowCount}
-        initialState={{
-          columns: {
-            columnVisibilityModel: {
-              permissions: false,
-              group: false,
-              owner: false,
-            },
-          },
-        }}
+        {...columnLayout.gridProps}
+        slots={columnLayout.slots}
+        slotProps={columnLayout.slotProps}
+        sortModel={sortModel}
+        onSortModelChange={setSortModel}
         pagination
         paginationMode="server"
         filterMode="server"
+        filterDebounceMs={300}
         paginationModel={paginationModel}
         onPaginationModelChange={setPaginationModel}
         {...(autoSize
@@ -343,6 +581,11 @@ const FileDataGrid: React.FC<FileDataGridProps> = ({
         autosizeOnMount={false}
         filterModel={filterModel}
         onFilterModelChange={(m) => onFilterModelChange?.(m)}
+      />
+      <AnnotationDialog
+        target={annotationTarget}
+        onClose={() => setAnnotationTarget(null)}
+        onChanged={() => void refreshBadges(rows)}
       />
     </div>
   );

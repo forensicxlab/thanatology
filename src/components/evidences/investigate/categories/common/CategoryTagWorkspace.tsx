@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { usePersistedViewState } from "../../../../../store/viewStateStore";
+import { GridViewContext, type GridViewIds } from "./persistentGrid";
 import {
   Alert,
   Box,
@@ -10,6 +12,18 @@ import {
 } from "@mui/material";
 
 const FILES_PANE = "__category_files__";
+
+/** Remembered by tag name and pane id, which survive new tags appearing. */
+type WorkspaceSelection = { tag: string | null; pane: string | null };
+
+function sanitizeSelection(stored: unknown): WorkspaceSelection | undefined {
+  const value = stored as WorkspaceSelection | null;
+  return value &&
+    (value.tag === null || typeof value.tag === "string") &&
+    (value.pane === null || typeof value.pane === "string")
+    ? value
+    : undefined;
+}
 
 /** A parsed-data view available for the currently selected artifact tag. */
 export interface CategoryTagView {
@@ -34,6 +48,11 @@ export interface CategoryTagWorkspaceProps<
 > {
   evidenceId: number;
   partitionId: number;
+  /**
+   * Stable workspace identity ("system", "users", ...): keys the remembered
+   * tag/pane selection and the identity of every pane's grids.
+   */
+  viewKey: string;
   /** Used in accessible labels and compact loading/error states. */
   workspaceLabel: string;
   /**
@@ -83,6 +102,7 @@ function getErrorMessage(error: unknown): string {
 function CategoryTagWorkspace<TDescriptor extends CategoryTagDescriptor>({
   evidenceId,
   partitionId,
+  viewKey,
   workspaceLabel,
   loadItems,
   viewsForItem,
@@ -96,16 +116,22 @@ function CategoryTagWorkspace<TDescriptor extends CategoryTagDescriptor>({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadVersion, setReloadVersion] = useState(0);
-  const [selectedTagIndex, setSelectedTagIndex] = useState(0);
-  const [selectedPane, setSelectedPane] = useState<string | null>(null);
+  const selectionScope = useMemo(
+    () => ({ evidenceId, partitionId, viewId: `${viewKey}.workspace` }),
+    [evidenceId, partitionId, viewKey],
+  );
+  const [selection, setSelection] = usePersistedViewState<WorkspaceSelection>(
+    selectionScope,
+    "selection",
+    { tag: null, pane: null },
+    sanitizeSelection,
+  );
 
   useEffect(() => {
     let active = true;
 
     setLoading(true);
     setError(null);
-    setSelectedTagIndex(0);
-    setSelectedPane(null);
 
     loadItems(evidenceId, partitionId)
       .then((nextItems) => {
@@ -130,6 +156,10 @@ function CategoryTagWorkspace<TDescriptor extends CategoryTagDescriptor>({
     };
   }, [evidenceId, loadItems, partitionId, reloadVersion]);
 
+  // A remembered tag that is no longer present falls back to the first one.
+  const rememberedIndex = items.findIndex((item) => item.tag === selection.tag);
+  const selectedTagIndex = rememberedIndex >= 0 ? rememberedIndex : 0;
+  const selectedPane = rememberedIndex >= 0 ? selection.pane : null;
   const activeItem = items[selectedTagIndex] ?? items[0];
   const parsedViews = useMemo(
     () => (activeItem ? [...viewsForItem(activeItem)] : []),
@@ -219,6 +249,11 @@ function CategoryTagWorkspace<TDescriptor extends CategoryTagDescriptor>({
     (view) => `view:${view.id}` === paneValue,
   );
   const filesNode = filesForItem(activeItem);
+  const paneId = selectedView?.id ?? "files";
+  const gridViewIds: GridViewIds = {
+    stateId: `${viewKey}.${activeItem.tag}.${paneId}`,
+    layoutId: `${viewKey}.${paneId}`,
+  };
 
   return (
     <Box
@@ -232,10 +267,9 @@ function CategoryTagWorkspace<TDescriptor extends CategoryTagDescriptor>({
     >
       <Tabs
         value={selectedTagIndex}
-        onChange={(_, nextIndex: number) => {
-          setSelectedTagIndex(nextIndex);
-          setSelectedPane(null);
-        }}
+        onChange={(_, nextIndex: number) =>
+          setSelection({ tag: items[nextIndex]?.tag ?? null, pane: null })
+        }
         aria-label={`${workspaceLabel} artifact groups`}
         variant="scrollable"
         scrollButtons="auto"
@@ -270,7 +304,9 @@ function CategoryTagWorkspace<TDescriptor extends CategoryTagDescriptor>({
         {parsedViews.length > 0 && (
           <Tabs
             value={paneValue}
-            onChange={(_, nextPane: string) => setSelectedPane(nextPane)}
+            onChange={(_, nextPane: string) =>
+              setSelection({ tag: activeItem.tag, pane: nextPane })
+            }
             aria-label={`${activeItem.tag} parsed views`}
             variant="scrollable"
             scrollButtons="auto"
@@ -311,7 +347,9 @@ function CategoryTagWorkspace<TDescriptor extends CategoryTagDescriptor>({
             overflow: "hidden",
           }}
         >
-          {selectedView?.node ?? filesNode}
+          <GridViewContext.Provider value={gridViewIds}>
+            {selectedView?.node ?? filesNode}
+          </GridViewContext.Provider>
         </Box>
       </Box>
     </Box>

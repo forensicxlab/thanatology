@@ -5,6 +5,7 @@ import {
   GridRowParams,
   useGridApiRef,
 } from "@mui/x-data-grid-pro";
+import { FilteredBar, usePersistentDataGrid } from "../common/persistentGrid";
 import { Alert, Box, Chip, CircularProgress, Typography } from "@mui/material";
 import CallReceivedIcon from "@mui/icons-material/CallReceived";
 import CallMadeIcon from "@mui/icons-material/CallMade";
@@ -64,6 +65,13 @@ function directionChip(row: CallDisplayRow) {
 
 export default function CallsGrid({ evidenceId, partitionId }: CallsGridProps) {
   const apiRef = useGridApiRef();
+  const grid = usePersistentDataGrid({
+    evidenceId,
+    partitionId,
+    viewId: "mobile.calls",
+    defaultSort: [{ field: "ts", sort: "desc" }],
+    defaultPagination: { page: 0, pageSize: 50 },
+  });
   const { start, end } = useTimeFilter();
   const [rows, setRows] = React.useState<CallDisplayRow[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -133,6 +141,10 @@ export default function CallsGrid({ evidenceId, partitionId }: CallsGridProps) {
     ],
     [],
   );
+  const layoutColumns = React.useMemo(
+    () => grid.layout.applyLayout(columns),
+    [columns, grid.layout.applyLayout],
+  );
 
   if (error) {
     return <Alert severity="error">Failed to load calls: {error}</Alert>;
@@ -163,20 +175,19 @@ export default function CallsGrid({ evidenceId, partitionId }: CallsGridProps) {
   return (
     <Box sx={{ display: "flex", flexDirection: "column", width: "100%", flexGrow: 1, minHeight: 0 }}>
       <TimeFilterBanner noun="call records" timestampLabel="call time" />
+      <FilteredBar active={grid.filtered} onClear={grid.clearFilters} />
       <DataGridPro
+        key={grid.layout.key}
         apiRef={apiRef}
+        {...grid.gridProps}
         rows={rows}
-        columns={columns}
+        columns={layoutColumns}
         getRowId={(r) => r.id}
         density="compact"
         showToolbar
         disableRowSelectionOnClick
         pagination
         pageSizeOptions={[25, 50, 100, 250]}
-        initialState={{
-          pagination: { paginationModel: { pageSize: 50, page: 0 } },
-          sorting: { sortModel: [{ field: "ts", sort: "desc" }] },
-        }}
         getDetailPanelContent={(params: GridRowParams<CallDisplayRow>) => (
           <IosJsonDetailPanel jsonRaw={params.row.json} />
         )}

@@ -1,9 +1,16 @@
 import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+// syspolicyd rejected this pinned binary for a revoked certificate on
+// 2026-11-27 and moved the enclosing QA app to Trash. Check before CI signing.
+const blockedArtifacts = new Map([
+  ["19c14732faf6c574365bcc58ee3a54e947ba030147f954f797b687118d510116",
+    "macOS rejected the FT601 driver for a revoked certificate. Replace it with a verified artifact before packaging; do not re-sign it to bypass this rejection."],
+]);
 
 const targets = {
   "aarch64-apple-darwin": {
@@ -11,7 +18,7 @@ const targets = {
     files: {
       "resources/leechcore/aarch64-apple-darwin/LICENSE.txt": null,
       "resources/leechcore/aarch64-apple-darwin/leechcore_ft601_driver_macos.dylib":
-        "19c14732faf6c574365bcc58ee3a54e947ba030147f954f797b687118d510116",
+        "146cd2c3bc4025588926ae20438e44cb073f1c04ce772cbdfcb623abe8c98b75",
       "resources/leechcore/aarch64-apple-darwin/libftd3xx.dylib":
         "70eb91d10524a5a750b5653407c3d955ac1c37f32389a2bb0ec41aeb23cf2b4d",
       "resources/leechcore/aarch64-apple-darwin/license_info_all.txt": null,
@@ -65,17 +72,27 @@ if (!configuredResources || typeof configuredResources !== "object") {
 }
 
 const expectedSources = Object.keys(specification.files).sort();
-const configuredSources = Object.keys(configuredResources).sort();
+const frameworks = target === "aarch64-apple-darwin" ? config?.bundle?.macOS?.frameworks : [];
+if (!Array.isArray(frameworks) || frameworks.some(source => typeof source !== "string" || !source.endsWith(".dylib"))) {
+  fail(`${specification.config} must list its macOS dynamic libraries as frameworks`);
+}
+const expectedFrameworks = target === "aarch64-apple-darwin"
+  ? expectedSources.filter(source => source.endsWith(".dylib")) : [];
+if (JSON.stringify([...frameworks].sort()) !== JSON.stringify(expectedFrameworks)) {
+  fail(`${specification.config} does not contain the expected signed framework set`);
+}
+const configuredSources = [...Object.keys(configuredResources), ...frameworks].sort();
 if (JSON.stringify(expectedSources) !== JSON.stringify(configuredSources)) {
   fail(`${specification.config} does not contain the expected resource set`);
 }
 
 const destinations = new Set();
 for (const [source, expectedSha256] of Object.entries(specification.files)) {
-  const destination = configuredResources[source];
+  const isFramework = frameworks.includes(source);
+  const destination = isFramework ? `Frameworks/${basename(source)}` : configuredResources[source];
   if (
     typeof destination !== "string" ||
-    !destination.startsWith("leechcore-runtime/") ||
+    !(isFramework || destination.startsWith("leechcore-runtime/")) ||
     destinations.has(destination)
   ) {
     fail(`${source} has an invalid or duplicate bundle destination`);
@@ -97,6 +114,9 @@ for (const [source, expectedSha256] of Object.entries(specification.files)) {
     const actualSha256 = createHash("sha256")
       .update(readFileSync(sourcePath))
       .digest("hex");
+    if (blockedArtifacts.has(actualSha256)) {
+      fail(`${source}: ${blockedArtifacts.get(actualSha256)}`);
+    }
     if (actualSha256 !== expectedSha256) {
       fail(`${source} SHA-256 is ${actualSha256}, expected ${expectedSha256}`);
     }

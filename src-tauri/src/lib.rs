@@ -1,5 +1,4 @@
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
-use env_logger;
 use exhume_body::Body;
 use exhume_filesystem::detected_fs::detect_filesystem;
 use exhume_filesystem::Filesystem;
@@ -28,18 +27,98 @@ use modules::th_filesystem::{
     compute_hash, dump_file_to_disk, get_fs_info, parse_plist_file, read_file_bytes,
     read_file_prefix, read_file_slice, read_file_slice_bytes, register_media_source,
 };
+use modules::th_image_credentials::{body_open_options, open_image, ImageCredentials};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AiConfig {
     pub provider: String,
     pub endpoint: String,
     pub api_key: String,
     pub model: String,
+    #[serde(default)]
+    pub auth_mode: exhume_agent::auth::AuthMode,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub runtime_path: Option<String>,
     pub enable_text_specialist: bool,
     pub enable_image_specialist: bool,
     pub enable_audio_specialist: bool,
     #[serde(default = "default_batch_size")]
     pub batch_size: u32,
+}
+
+impl std::fmt::Debug for AiConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AiConfig")
+            .field("provider", &self.provider)
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("auth_mode", &self.auth_mode)
+            .field("account_id", &self.account_id)
+            .field("api_key", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Resolve secrets only in the backend and fail before pipeline admission when the
+/// legacy background specialists cannot honor the selected authentication/destination.
+async fn resolve_specialist_credentials(
+    config: AiConfig,
+    app: &AppHandle,
+) -> Result<AiConfig, String> {
+    let path = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("ai_config.json");
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = AI_CONFIG_LOCK
+            .lock()
+            .map_err(|_| "AI configuration is unavailable".to_string())?;
+        let requested = config.clone();
+        resolve_specialist_credentials_with(config, |_| {
+            load_saved_api_key_at_path(&path, &requested)
+        })
+    })
+    .await
+    .map_err(|_| "Could not load the background specialist credentials".to_string())?
+}
+
+fn resolve_specialist_credentials_with(
+    mut config: AiConfig,
+    load_key: impl FnOnce(&str) -> Result<Option<String>, String>,
+) -> Result<AiConfig, String> {
+    if !config.enable_text_specialist
+        && !config.enable_image_specialist
+        && !config.enable_audio_specialist
+    {
+        config.api_key.clear();
+        return Ok(config);
+    }
+    if config.auth_mode != exhume_agent::auth::AuthMode::ApiKey {
+        return Err("Background AI specialists do not support provider-account authentication. Disable the background specialists or explicitly select a supported API-key/local service; subscription access is never converted to API usage.".into());
+    }
+    if config.model.trim().is_empty() {
+        return Err("Select a model before enabling background AI specialists.".into());
+    }
+    if config.provider == "copilot" {
+        config.api_key.clear();
+        return Ok(config);
+    }
+    if config.provider != "openai"
+        || config.endpoint.trim_end_matches('/') != "https://api.openai.com/v1"
+    {
+        return Err("Background AI specialists currently support only the configured Copilot services or public OpenAI API-key access. Disable them for other providers/custom endpoints; no provider fallback is permitted.".into());
+    }
+    if config.api_key.trim().is_empty() {
+        config.api_key = load_key("thanatology:openai")?.unwrap_or_default();
+    }
+    if config.api_key.trim().is_empty() {
+        return Err("OpenAI background specialists need a saved API key. Save one in Settings or disable these specialists before processing.".into());
+    }
+    Ok(config)
 }
 
 fn default_batch_size() -> u32 {
@@ -191,8 +270,6 @@ fn list_physical_devices() -> Result<Vec<PhysicalDevice>, String> {
 fn as_sqlite_url(path_or_url: &str) -> String {
     if path_or_url.starts_with("sqlite:") {
         path_or_url.to_string()
-    } else if path_or_url.starts_with('/') {
-        format!("sqlite:{}", path_or_url)
     } else {
         format!("sqlite:{}", path_or_url)
     }
@@ -303,14 +380,24 @@ pub struct ExtractionModule {
     pub description: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcessingTaskKind {
+    Pipeline,
+    Recovery,
+    AttachmentRecovery,
+}
+
 pub struct ProcessingEntry {
     pub cancel: Arc<AtomicBool>,
     pub handle: tauri::async_runtime::JoinHandle<()>,
+    pub(crate) kind: ProcessingTaskKind,
 }
 
+#[derive(Default)]
 pub struct ProcessingState {
     pub tokens: Mutex<HashMap<i64, ProcessingEntry>>,
     lifecycle_operations: Mutex<HashSet<i64>>,
+    pub(crate) asset_requests: modules::th_artifacts::assets::AssetRequests,
 }
 
 pub(crate) struct ProcessingLifecycleGuard<'a> {
@@ -329,6 +416,20 @@ impl Drop for ProcessingLifecycleGuard<'_> {
 }
 
 impl ProcessingState {
+    pub(crate) fn request_recovery_cancellation(&self, evidence_id: i64) -> Result<(), String> {
+        let tokens = self
+            .tokens
+            .lock()
+            .map_err(|_| "Failed to inspect active evidence processing tasks.")?;
+        if let Some(entry) = tokens
+            .get(&evidence_id)
+            .filter(|entry| entry.kind == ProcessingTaskKind::Recovery)
+        {
+            entry.cancel.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     fn reap_finished_task(tokens: &mut HashMap<i64, ProcessingEntry>, evidence_id: i64) {
         if tokens
             .get(&evidence_id)
@@ -563,6 +664,50 @@ async fn open_existing_main_pool(path: &Path) -> Result<SqlitePool, String> {
         .map_err(|error| format!("Failed to open the main database: {error}"))
 }
 
+// Stage 5 is deliberately retained: older cases use it as a resting,
+// reviewable state, so it cannot prove interrupted AI work after a restart.
+async fn stop_interrupted_lifecycles(pool: &SqlitePool) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar("UPDATE evidence SET status=-1 WHERE status IN (-2,2,3,4) RETURNING id")
+        .fetch_all(pool)
+        .await
+}
+
+async fn reconcile_startup_processing(app: &AppHandle) -> Result<(), String> {
+    let main_path = main_database_path(app)?;
+    let main = open_existing_main_pool(&main_path).await?;
+    let stopped = stop_interrupted_lifecycles(&main)
+        .await
+        .map_err(|e| e.to_string());
+    main.close().await;
+    for id in stopped? {
+        let (_, path) = app_evidence_paths(app, id)?;
+        if !path.is_file() {
+            continue;
+        }
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(existing_sqlite_options(&path))
+            .await
+            .map_err(|e| e.to_string())?;
+        let present = sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='index_runs'",
+        )
+        .fetch_one(&pool)
+        .await
+        .map_err(|e| e.to_string());
+        let result = match present {
+            Ok(1) => modules::th_index::finalize_interrupted_reports(&pool, id, None).await,
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        };
+        pool.close().await;
+        if let Err(error) = result {
+            log::warn!("Could not finalize interrupted evidence {id}: {error}");
+        }
+    }
+    Ok(())
+}
+
 async fn fetch_evidence_source(
     pool: &SqlitePool,
     evidence_id: i64,
@@ -762,6 +907,15 @@ async fn remove_file_if_present(path: &Path) -> Result<(), String> {
 }
 
 async fn remove_analysis_database_files(database_path: &Path) -> Result<(), String> {
+    let assets = database_path.with_extension("assets");
+    if assets
+        .try_exists()
+        .map_err(|e| format!("Cannot inspect the asset cache: {e}"))?
+    {
+        tokio::fs::remove_dir_all(&assets)
+            .await
+            .map_err(|e| format!("Cannot remove the derived asset cache: {e}"))?;
+    }
     let database_path_text = database_path.to_string_lossy();
     for path in [
         database_path.to_path_buf(),
@@ -825,11 +979,13 @@ async fn cancel_processing(
     let had_live_task = entry
         .as_ref()
         .is_some_and(|entry| !entry.handle.inner().is_finished());
+    let was_recovery = entry
+        .as_ref()
+        .is_some_and(|entry| entry.kind != ProcessingTaskKind::Pipeline);
 
     if let Some(entry) = entry {
         if had_live_task {
             entry.cancel.store(true, Ordering::Relaxed);
-            entry.handle.abort();
         }
         // Awaiting guarantees the task has dropped its SQLite pools before a
         // later reset/delete is allowed to touch the database files.
@@ -839,14 +995,29 @@ async fn cancel_processing(
     let (main_db_path, evidence_db_path) = app_evidence_paths(&app, evidence_id)?;
     let main_pool = open_existing_main_pool(&main_db_path).await?;
 
+    if was_recovery {
+        let source = fetch_evidence_source(&main_pool, evidence_id).await?;
+        main_pool.close().await;
+        return Ok(CancelProcessingResult {
+            outcome: "recoveryStopped",
+            status: source.status,
+        });
+    }
+
     if had_live_task {
-        update_evidence_status(&main_pool, evidence_id, -1)
+        let source = fetch_evidence_source(&main_pool, evidence_id).await?;
+        let stopped_status = if source.status == 6 || source.status < 0 {
+            source.status
+        } else {
+            -1
+        };
+        update_evidence_status(&main_pool, evidence_id, stopped_status)
             .await
             .map_err(|error| format!("Failed to update evidence status: {error}"))?;
         main_pool.close().await;
         return Ok(CancelProcessingResult {
             outcome: "stopped",
-            status: -1,
+            status: stopped_status,
         });
     }
 
@@ -885,6 +1056,7 @@ async fn reset_evidence(
     spatiotemporal_state: tauri::State<'_, modules::th_spatiotemporal::SpatiotemporalSessionState>,
     evidence_id: i64,
 ) -> Result<(), String> {
+    let _update_work = crate::modules::th_updater::begin_work(&app, "Evidence maintenance")?;
     let _lifecycle_guard = processing_state.begin_idle_lifecycle(evidence_id, "restart")?;
 
     let (main_db_path, evidence_db_path) = app_evidence_paths(&app, evidence_id)?;
@@ -907,8 +1079,10 @@ async fn reset_evidence(
     update_evidence_status(&main_pool, evidence_id, 1)
         .await
         .map_err(|error| format!("Failed to update evidence status: {error}"))?;
+    app.state::<ImageCredentials>()
+        .forget_if_unshared(&main_pool, &source.path, evidence_id)
+        .await;
     main_pool.close().await;
-
     info!("Successfully reset evidence ID {}", evidence_id);
     Ok(())
 }
@@ -990,6 +1164,7 @@ async fn relink_evidence_source_and_reset(
     evidence_id: i64,
     new_path: String,
 ) -> Result<EvidenceSourceRelinkResult, String> {
+    let _update_work = crate::modules::th_updater::begin_work(&app, "Evidence maintenance")?;
     let _lifecycle_guard =
         processing_state.begin_idle_lifecycle(evidence_id, "relink and reset")?;
     if new_path.trim().is_empty() {
@@ -1025,6 +1200,15 @@ async fn relink_evidence_source_and_reset(
         .await
     }
     .await;
+    if let Ok(result) = &operation_result {
+        let credentials = app.state::<ImageCredentials>();
+        credentials
+            .forget_if_unshared(&main_pool, &result.old_path, evidence_id)
+            .await;
+        credentials
+            .forget_if_unshared(&main_pool, &result.new_path, evidence_id)
+            .await;
+    }
     main_pool.close().await;
     operation_result
 }
@@ -1168,18 +1352,30 @@ async fn get_evidence_source_status(
 /// Auto-detect the disk image format based on headers extension or content.
 /// otherwise we return "RAW".
 #[tauri::command]
-fn check_disk_image_format(path: String) -> Result<String, String> {
+fn check_disk_image_format(app: tauri::AppHandle, path: String) -> Result<String, String> {
+    let _update_work = crate::modules::th_updater::begin_work(&app, "Evidence preprocessing")?;
+    let body = open_image(&app, &path)?;
+    Ok(body.format_description().to_string())
+}
+
+#[cfg(test)]
+fn check_disk_image_format_at_path(path: String) -> Result<String, String> {
     let body: Body = Body::try_new(path.clone(), "auto")
         .map_err(|err| format!("Unable to open evidence source '{path}': {err}"))?;
     Ok(body.format_description().to_string())
 }
 
+#[tauri::command]
+fn disk_image_size(app: AppHandle, path: String) -> Result<u64, String> {
+    Ok(open_image(&app, &path)?.get_image_size())
+}
+
 /// Exhuming the partitions from the disk image.
 /// Returns the Partition object found by exhume_partitions.
 #[tauri::command]
-fn discover_partitions(path: String) -> Result<Partitions, String> {
-    let mut body: Body = Body::try_new(path.clone(), "auto")
-        .map_err(|err| format!("Unable to open evidence source '{path}': {err}"))?;
+fn discover_partitions(app: tauri::AppHandle, path: String) -> Result<Partitions, String> {
+    let _update_work = crate::modules::th_updater::begin_work(&app, "Evidence preprocessing")?;
+    let mut body = open_image(&app, &path)?;
     match Partitions::new(&mut body) {
         Ok(discover_partitions) => Ok(discover_partitions),
         Err(err) => Err(format!("Could not discover partitions: {:?}", err)),
@@ -1189,9 +1385,12 @@ fn discover_partitions(path: String) -> Result<Partitions, String> {
 /// Attempt to read the selected partition from the disk image.
 /// Here we try to read the selected partitions.
 #[tauri::command]
-fn read_mbr_partition(partition: MBRPartitionEntry, path: String) -> Result<bool, String> {
-    let mut body: Body = Body::try_new(path.clone(), "auto")
-        .map_err(|err| format!("Unable to open evidence source '{path}': {err}"))?;
+fn read_mbr_partition(
+    app: AppHandle,
+    partition: MBRPartitionEntry,
+    path: String,
+) -> Result<bool, String> {
+    let body = open_image(&app, &path)?;
     let partition_size_result =
         (partition.size_sectors as u64).checked_mul(body.get_sector_size() as u64);
 
@@ -1213,17 +1412,14 @@ fn read_mbr_partition(partition: MBRPartitionEntry, path: String) -> Result<bool
         .transpose()?;
 
     let fs = match detect_filesystem(
-        &mut body,
+        &body,
         partition.first_byte_addr as u64,
         partition_size,
         key_material,
     ) {
         Ok(_) => true,
         Err(err) => {
-            return Err(format!(
-                "Error detecting the filesystem: {}",
-                err.to_string()
-            ));
+            return Err(format!("Error detecting the filesystem: {}", err));
         }
     };
     Ok(fs)
@@ -1231,28 +1427,26 @@ fn read_mbr_partition(partition: MBRPartitionEntry, path: String) -> Result<bool
 
 /// Detect the filesystem inside a logical image (single filesystem snapshot).
 #[tauri::command]
-fn detect_logical_filesystem(path: String) -> Result<String, String> {
-    let mut body: Body = Body::try_new(path.clone(), "auto")
-        .map_err(|err| format!("Unable to open evidence source '{path}': {err}"))?;
-    let size = std::fs::metadata(&path)
-        .map_err(|e| format!("Failed to stat image: {}", e))?
-        .len();
-    let fs = match detect_filesystem(&mut body, 0, size, None) {
+fn detect_logical_filesystem(app: tauri::AppHandle, path: String) -> Result<String, String> {
+    let _update_work = crate::modules::th_updater::begin_work(&app, "Evidence preprocessing")?;
+    let body = open_image(&app, &path)?;
+    let size = body.get_image_size();
+    let fs = match detect_filesystem(&body, 0, size, None) {
         Ok(fs) => fs,
         Err(err) => {
-            return Err(format!(
-                "Error detecting the filesystem: {}",
-                err.to_string()
-            ));
+            return Err(format!("Error detecting the filesystem: {}", err));
         }
     };
-    return Ok(fs.filesystem_type());
+    Ok(fs.filesystem_type())
 }
 
 #[tauri::command]
-fn read_gpt_partition(partition: GPTPartitionEntry, path: String) -> Result<bool, String> {
-    let mut body: Body = Body::try_new(path.clone(), "auto")
-        .map_err(|err| format!("Unable to open evidence source '{path}': {err}"))?;
+fn read_gpt_partition(
+    app: AppHandle,
+    partition: GPTPartitionEntry,
+    path: String,
+) -> Result<bool, String> {
+    let body = open_image(&app, &path)?;
     let partition_size_result = (partition.ending_lba - partition.starting_lba + 1)
         .checked_mul(body.get_sector_size() as u64);
     let partition_first_byte_addr = partition
@@ -1280,13 +1474,10 @@ fn read_gpt_partition(partition: GPTPartitionEntry, path: String) -> Result<bool
         })
         .transpose()?;
 
-    let fs = match detect_filesystem(&mut body, partition_start, partition_size, key_material) {
+    let fs = match detect_filesystem(&body, partition_start, partition_size, key_material) {
         Ok(_) => true,
         Err(err) => {
-            return Err(format!(
-                "Error detecting the filesystem: {}",
-                err.to_string()
-            ));
+            return Err(format!("Error detecting the filesystem: {}", err));
         }
     };
     Ok(fs)
@@ -1411,7 +1602,7 @@ async fn open_processing_body_or_stop(
     main_pool: &SqlitePool,
     app: &AppHandle,
 ) -> Option<Body> {
-    match Body::try_new(evidence_path.to_string(), "auto") {
+    match open_image(app, evidence_path) {
         Ok(body) => Some(body),
         Err(error) => {
             let message = format!(
@@ -1439,9 +1630,16 @@ async fn process_partitions(
     ai_config: AiConfig,
     app: AppHandle,
 ) -> Result<(), String> {
+    let ai_config = resolve_specialist_credentials(ai_config, &app).await?;
+    let update_work = crate::modules::th_updater::begin_work(&app, "Evidence processing")?;
     let processing_state = app.state::<ProcessingState>();
     let start_guard = processing_state.begin_idle_lifecycle(evidence_id, "start processing")?;
     let (main_db_path, evidence_db_path) = app_evidence_paths(&app, evidence_id)?;
+    // A locked image must not enter a running status or clear prior analysis.
+    let main_pool = open_existing_main_pool(&main_db_path).await?;
+    let source = fetch_evidence_source(&main_pool, evidence_id).await;
+    main_pool.close().await;
+    body_open_options(&app, &source?.path)?;
     let admission = admit_processing_start_at_paths(
         &main_db_path,
         &evidence_db_path,
@@ -1456,6 +1654,7 @@ async fn process_partitions(
     let app_for_task = app.clone();
 
     let handle = tauri::async_runtime::spawn(async move {
+        let _update_work = update_work;
         let app = app_for_task;
         let cancel_token = cancel_for_task;
         let ProcessingAdmission {
@@ -1487,7 +1686,7 @@ async fn process_partitions(
 
         // Sector size and image size reference (uses logical size from body metadata,
         // not the container file size — critical for compressed formats like AFF4).
-        let body_for_info = match Body::try_new(evidence_path.clone(), "auto") {
+        let body_for_info = match open_image(&app, &evidence_path) {
             Ok(body) => body,
             Err(error) => {
                 let message = format!(
@@ -1519,11 +1718,7 @@ async fn process_partitions(
 
         // Create logical partition entry (in evidence DB) if none exist
         if partition_rows.is_empty() {
-            let size_sectors = if sector_size_u64 > 0 {
-                image_size / sector_size_u64
-            } else {
-                0
-            };
+            let size_sectors = image_size.checked_div(sector_size_u64).unwrap_or(0);
 
             if let Err(err) = sqlx::query(
                 "INSERT INTO partitions (evidence_id, kind, first_byte_addr, size_sectors, sector_size, size_bytes) VALUES (?, 'logical', 0, ?, ?, ?)",
@@ -1582,11 +1777,7 @@ async fn process_partitions(
             // declared image size so that compressed formats (AFF4, EWF, …) report the
             // correct uncompressed size rather than the container file size.
             let (effective_size_bytes, effective_size_sectors) = if kind.as_str() == "logical" {
-                let s = if sector_size_u64 > 0 {
-                    image_size / sector_size_u64
-                } else {
-                    0
-                };
+                let s = image_size.checked_div(sector_size_u64).unwrap_or(0);
                 (image_size, s)
             } else {
                 (size_bytes as u64, size_sectors as u64)
@@ -1690,11 +1881,22 @@ async fn process_partitions(
                 return;
             }
 
+            let coverage = modules::th_index::coverage_warning(&evidence_pool, evidence_id, None)
+                .await
+                .unwrap_or_else(|error| {
+                    Some(format!(
+                        "[WARNING] Cannot determine index coverage: {error}"
+                    ))
+                });
             emit_progress_event(
                 &evidence_id,
                 ProgressMessageLevel::Main,
-                ProgressMessageType::Success,
-                "Successfully indexed all partitions.",
+                if coverage.is_some() {
+                    ProgressMessageType::Info
+                } else {
+                    ProgressMessageType::Success
+                },
+                coverage.unwrap_or_else(|| "Successfully indexed all partitions.".to_string()),
                 &app,
             );
         }
@@ -1716,7 +1918,7 @@ async fn process_partitions(
                     return;
                 }
 
-                let Some(mut body) = open_processing_body_or_stop(
+                let Some(body) = open_processing_body_or_stop(
                     evidence_id,
                     &evidence_path,
                     "file identification",
@@ -1742,29 +1944,46 @@ async fn process_partitions(
                         bitlocker_fvek: Some(fvek),
                     });
 
-                let mut fs = match detect_filesystem(
-                    &mut body,
-                    p.first_byte_addr,
-                    bytes_len,
-                    key_material,
-                ) {
-                    Ok(fs) => fs,
-                    Err(err) => {
-                        emit_progress_event(
-                            &evidence_id,
-                            ProgressMessageLevel::Main,
-                            ProgressMessageType::Error,
-                            format!(
-                                "Could not detect filesystem for {} partition (id {}): {}",
-                                p.kind, p.id, err
-                            ),
-                            &app,
-                        );
-                        continue;
-                    }
-                };
+                let mut fs =
+                    match detect_filesystem(&body, p.first_byte_addr, bytes_len, key_material) {
+                        Ok(fs) => fs,
+                        Err(err) => {
+                            emit_progress_event(
+                                &evidence_id,
+                                ProgressMessageLevel::Main,
+                                ProgressMessageType::Error,
+                                format!(
+                                    "Could not detect filesystem for {} partition (id {}): {}",
+                                    p.kind, p.id, err
+                                ),
+                                &app,
+                            );
+                            continue;
+                        }
+                    };
 
-                identify_file_types(&mut fs, evidence_id, p.id, &app, evidence_pool.clone()).await;
+                if let Err(error) = identify_file_types(
+                    &mut fs,
+                    evidence_id,
+                    p.id,
+                    &app,
+                    evidence_pool.clone(),
+                    Some(cancel_token.clone()),
+                )
+                .await
+                {
+                    emit_progress_event(
+                        &evidence_id,
+                        ProgressMessageLevel::Main,
+                        ProgressMessageType::Error,
+                        format!("Analysis stopped: {error}"),
+                        &app,
+                    );
+                    update_evidence_status(&main_pool, evidence_id, -3)
+                        .await
+                        .ok();
+                    return;
+                }
             }
 
             update_evidence_status(&evidence_pool, evidence_id, 4)
@@ -1806,7 +2025,7 @@ async fn process_partitions(
                     return;
                 }
 
-                let Some(mut body) = open_processing_body_or_stop(
+                let Some(body) = open_processing_body_or_stop(
                     evidence_id,
                     &evidence_path,
                     "artefact identification",
@@ -1832,8 +2051,7 @@ async fn process_partitions(
                         bitlocker_fvek: Some(fvek),
                     });
 
-                if detect_filesystem(&mut body, p.first_byte_addr, bytes_len, key_material).is_err()
-                {
+                if detect_filesystem(&body, p.first_byte_addr, bytes_len, key_material).is_err() {
                     continue;
                 }
 
@@ -1854,7 +2072,27 @@ async fn process_partitions(
                     &app,
                 );
 
-                identify_artefacts(evidence_id, p.id, &app, &evidence_pool).await;
+                if let Err(error) = identify_artefacts(
+                    evidence_id,
+                    p.id,
+                    &app,
+                    &evidence_pool,
+                    Some(cancel_token.clone()),
+                )
+                .await
+                {
+                    emit_progress_event(
+                        &evidence_id,
+                        ProgressMessageLevel::Main,
+                        ProgressMessageType::Error,
+                        format!("Analysis stopped: {error}"),
+                        &app,
+                    );
+                    update_evidence_status(&main_pool, evidence_id, -4)
+                        .await
+                        .ok();
+                    return;
+                }
             }
 
             emit_progress_event(
@@ -1887,7 +2125,7 @@ async fn process_partitions(
                     return;
                 }
 
-                let Some(mut body) = open_processing_body_or_stop(
+                let Some(body) = open_processing_body_or_stop(
                     evidence_id,
                     &evidence_path,
                     "artefact parsing",
@@ -1913,15 +2151,11 @@ async fn process_partitions(
                         bitlocker_fvek: Some(fvek),
                     });
 
-                let mut fs = match detect_filesystem(
-                    &mut body,
-                    p.first_byte_addr,
-                    bytes_len,
-                    key_material,
-                ) {
-                    Ok(fs) => fs,
-                    Err(_) => continue,
-                };
+                let mut fs =
+                    match detect_filesystem(&body, p.first_byte_addr, bytes_len, key_material) {
+                        Ok(fs) => fs,
+                        Err(_) => continue,
+                    };
 
                 emit_progress_event(
                     &evidence_id,
@@ -1940,7 +2174,7 @@ async fn process_partitions(
                     &app,
                 );
 
-                extract_artefacts(
+                if let Err(error) = extract_artefacts(
                     evidence_id,
                     p.id,
                     &app,
@@ -1949,7 +2183,20 @@ async fn process_partitions(
                     &registry,
                     Some(cancel_token.clone()),
                 )
-                .await;
+                .await
+                {
+                    emit_progress_event(
+                        &evidence_id,
+                        ProgressMessageLevel::Main,
+                        ProgressMessageType::Error,
+                        format!("Analysis stopped: {error}"),
+                        &app,
+                    );
+                    update_evidence_status(&main_pool, evidence_id, -4)
+                        .await
+                        .ok();
+                    return;
+                }
 
                 populate_filesystem_timeline(evidence_id, p.id, &evidence_pool).await;
             }
@@ -2002,8 +2249,26 @@ async fn process_partitions(
                     evidence_pool.clone(),
                     &app,
                     ai_config.clone(),
+                    cancel_token.clone(),
                 )
                 .await;
+            }
+
+            if cancel_token.load(Ordering::Relaxed) {
+                update_evidence_status(&evidence_pool, evidence_id, -1)
+                    .await
+                    .ok();
+                update_evidence_status(&main_pool, evidence_id, -1)
+                    .await
+                    .ok();
+                emit_progress_event(
+                    &evidence_id,
+                    ProgressMessageLevel::Main,
+                    ProgressMessageType::Info,
+                    "AI analysis cancelled; parsed artefacts were retained.",
+                    &app,
+                );
+                return;
             }
 
             update_evidence_status(&evidence_pool, evidence_id, 6)
@@ -2014,12 +2279,23 @@ async fn process_partitions(
         update_evidence_status(&main_pool, evidence_id, 6)
             .await
             .ok();
+        let coverage = modules::th_index::coverage_warning(&evidence_pool, evidence_id, None)
+            .await
+            .unwrap_or_else(|error| {
+                Some(format!(
+                    "[WARNING] Cannot determine index coverage: {error}"
+                ))
+            });
         emit_progress_event(
             &evidence_id,
             ProgressMessageLevel::Main,
-            ProgressMessageType::Success,
+            if coverage.is_some() {
+                ProgressMessageType::Info
+            } else {
+                ProgressMessageType::Success
+            },
             ProcessingStatusPayload {
-                message: "Processing pipeline complete.".to_string(),
+                message: coverage.unwrap_or_else(|| "Processing pipeline complete.".to_string()),
                 status: 6,
                 phase: "complete",
             },
@@ -2038,6 +2314,7 @@ async fn process_partitions(
             tokens.insert(
                 evidence_id,
                 ProcessingEntry {
+                    kind: ProcessingTaskKind::Pipeline,
                     cancel: cancel_token,
                     handle: pending_handle.take().expect("pending processing handle"),
                 },
@@ -2064,6 +2341,8 @@ async fn process_folder(
     ai_config: AiConfig,
     app: AppHandle,
 ) -> Result<(), String> {
+    let ai_config = resolve_specialist_credentials(ai_config, &app).await?;
+    let update_work = crate::modules::th_updater::begin_work(&app, "Evidence processing")?;
     let processing_state = app.state::<ProcessingState>();
     let start_guard = processing_state.begin_idle_lifecycle(evidence_id, "start processing")?;
     let (main_db_path, evidence_db_path) = app_evidence_paths(&app, evidence_id)?;
@@ -2081,6 +2360,7 @@ async fn process_folder(
     let app_for_task = app.clone();
 
     let handle = tauri::async_runtime::spawn(async move {
+        let _update_work = update_work;
         let app = app_for_task;
         let cancel_token = cancel_for_task;
         let ProcessingAdmission {
@@ -2184,11 +2464,11 @@ async fn process_folder(
             &evidence_id,
             ProgressMessageLevel::Main,
             ProgressMessageType::Info,
-            format!("Indexing Folder..."),
+            "Indexing Folder...".to_string(),
             &app,
         );
 
-        index_folder(
+        if let Err(error) = index_folder(
             evidence_id,
             partition_id,
             folder_path.clone(),
@@ -2196,7 +2476,20 @@ async fn process_folder(
             &app,
             Some(cancel_token.clone()),
         )
-        .await;
+        .await
+        {
+            emit_progress_event(
+                &evidence_id,
+                ProgressMessageLevel::Main,
+                ProgressMessageType::Error,
+                format!("Folder indexing stopped: {error}"),
+                &app,
+            );
+            update_evidence_status(&main_pool, evidence_id, -1)
+                .await
+                .ok();
+            return;
+        }
 
         // Update main DB status for UI completion screen
         if let Err(err) = update_evidence_status(&main_pool, evidence_id, 3).await {
@@ -2210,11 +2503,22 @@ async fn process_folder(
             return;
         }
 
+        let coverage = modules::th_index::coverage_warning(&evidence_pool, evidence_id, None)
+            .await
+            .unwrap_or_else(|error| {
+                Some(format!(
+                    "[WARNING] Cannot determine index coverage: {error}"
+                ))
+            });
         emit_progress_event(
             &evidence_id,
             ProgressMessageLevel::Main,
-            ProgressMessageType::Success,
-            "Successfully indexed folder.",
+            if coverage.is_some() {
+                ProgressMessageType::Info
+            } else {
+                ProgressMessageType::Success
+            },
+            coverage.unwrap_or_else(|| "Successfully indexed folder.".to_string()),
             &app,
         );
 
@@ -2242,14 +2546,28 @@ async fn process_folder(
             exhume_filesystem::detected_fs::ImageStream,
         > = exhume_filesystem::detected_fs::DetectedFs::Folder(fs);
 
-        identify_file_types(
+        if let Err(error) = identify_file_types(
             &mut detected_fs,
             evidence_id,
             partition_id,
             &app,
             evidence_pool.clone(),
+            Some(cancel_token.clone()),
         )
-        .await;
+        .await
+        {
+            emit_progress_event(
+                &evidence_id,
+                ProgressMessageLevel::Main,
+                ProgressMessageType::Error,
+                format!("Analysis stopped: {error}"),
+                &app,
+            );
+            update_evidence_status(&main_pool, evidence_id, -3)
+                .await
+                .ok();
+            return;
+        }
         update_evidence_status(&evidence_pool, evidence_id, 4)
             .await
             .ok();
@@ -2282,7 +2600,27 @@ async fn process_folder(
             &app,
         );
 
-        identify_artefacts(evidence_id, partition_id, &app, &evidence_pool).await;
+        if let Err(error) = identify_artefacts(
+            evidence_id,
+            partition_id,
+            &app,
+            &evidence_pool,
+            Some(cancel_token.clone()),
+        )
+        .await
+        {
+            emit_progress_event(
+                &evidence_id,
+                ProgressMessageLevel::Main,
+                ProgressMessageType::Error,
+                format!("Analysis stopped: {error}"),
+                &app,
+            );
+            update_evidence_status(&main_pool, evidence_id, -4)
+                .await
+                .ok();
+            return;
+        }
         emit_progress_event(
             &evidence_id,
             ProgressMessageLevel::Main,
@@ -2322,7 +2660,7 @@ async fn process_folder(
             },
             &app,
         );
-        extract_artefacts(
+        if let Err(error) = extract_artefacts(
             evidence_id,
             partition_id,
             &app,
@@ -2331,7 +2669,20 @@ async fn process_folder(
             &registry,
             Some(cancel_token.clone()),
         )
-        .await;
+        .await
+        {
+            emit_progress_event(
+                &evidence_id,
+                ProgressMessageLevel::Main,
+                ProgressMessageType::Error,
+                format!("Analysis stopped: {error}"),
+                &app,
+            );
+            update_evidence_status(&main_pool, evidence_id, -4)
+                .await
+                .ok();
+            return;
+        }
 
         populate_filesystem_timeline(evidence_id, partition_id, &evidence_pool).await;
 
@@ -2373,8 +2724,26 @@ async fn process_folder(
             evidence_pool.clone(),
             &app,
             ai_config,
+            cancel_token.clone(),
         )
         .await;
+
+        if cancel_token.load(Ordering::Relaxed) {
+            update_evidence_status(&evidence_pool, evidence_id, -1)
+                .await
+                .ok();
+            update_evidence_status(&main_pool, evidence_id, -1)
+                .await
+                .ok();
+            emit_progress_event(
+                &evidence_id,
+                ProgressMessageLevel::Main,
+                ProgressMessageType::Info,
+                "AI analysis cancelled; parsed artefacts were retained.",
+                &app,
+            );
+            return;
+        }
 
         update_evidence_status(&evidence_pool, evidence_id, 6)
             .await
@@ -2382,12 +2751,23 @@ async fn process_folder(
         update_evidence_status(&main_pool, evidence_id, 6)
             .await
             .ok();
+        let coverage = modules::th_index::coverage_warning(&evidence_pool, evidence_id, None)
+            .await
+            .unwrap_or_else(|error| {
+                Some(format!(
+                    "[WARNING] Cannot determine index coverage: {error}"
+                ))
+            });
         emit_progress_event(
             &evidence_id,
             ProgressMessageLevel::Main,
-            ProgressMessageType::Success,
+            if coverage.is_some() {
+                ProgressMessageType::Info
+            } else {
+                ProgressMessageType::Success
+            },
             ProcessingStatusPayload {
-                message: "Processing pipeline complete.".to_string(),
+                message: coverage.unwrap_or_else(|| "Processing pipeline complete.".to_string()),
                 status: 6,
                 phase: "complete",
             },
@@ -2406,6 +2786,7 @@ async fn process_folder(
             tokens.insert(
                 evidence_id,
                 ProcessingEntry {
+                    kind: ProcessingTaskKind::Pipeline,
                     cancel: cancel_token,
                     handle: pending_handle
                         .take()
@@ -2474,6 +2855,7 @@ async fn file_size(path: String) -> Result<u64, String> {
 
 #[tauri::command]
 async fn new_whiteboard(app: AppHandle) -> Result<(), String> {
+    let _update_work = crate::modules::th_updater::begin_work(&app, "Opening a workspace")?;
     let label = "whiteboard";
 
     if let Some(win) = app.get_webview_window(label) {
@@ -2494,6 +2876,7 @@ async fn new_whiteboard(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 async fn new_fileviewer(app: AppHandle) -> Result<(), String> {
+    let _update_work = crate::modules::th_updater::begin_work(&app, "Opening a workspace")?;
     let label = "fileviewer";
 
     if let Some(win) = app.get_webview_window(label) {
@@ -2515,6 +2898,7 @@ async fn new_fileviewer(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 async fn new_shell(app: AppHandle) -> Result<(), String> {
+    let _update_work = crate::modules::th_updater::begin_work(&app, "Opening a workspace")?;
     let label = "shell";
 
     if let Some(win) = app.get_webview_window(label) {
@@ -2534,6 +2918,7 @@ async fn new_shell(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 async fn new_leechcore(app: AppHandle) -> Result<(), String> {
+    let _update_work = crate::modules::th_updater::begin_work(&app, "Opening a workspace")?;
     let label = "leechcore";
 
     if let Some(win) = app.get_webview_window(label) {
@@ -2559,35 +2944,240 @@ async fn save_ai_config(config: AiConfig, app: AppHandle) -> Result<(), String> 
         .app_local_data_dir()
         .map_err(|e| format!("Failed to get app local data dir: {}", e))?;
     let config_path = base_dir.join("ai_config.json");
-    let json = serde_json::to_string_pretty(&config)
-        .map_err(|e| format!("Failed to serialize AI config: {}", e))?;
-    std::fs::write(&config_path, json)
-        .map_err(|e| format!("Failed to write AI config file: {}", e))?;
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = AI_CONFIG_LOCK
+            .lock()
+            .map_err(|_| "AI configuration is unavailable".to_string())?;
+        save_ai_config_at_path(&config_path, config, |profile, key| {
+            exhume_agent::auth::save_api_key(profile, key).map_err(|error| error.to_string())
+        })
+    })
+    .await
+    .map_err(|_| "Could not finish saving the AI configuration".to_string())?
 }
 
 #[tauri::command]
-async fn load_ai_config(app: AppHandle) -> Result<AiConfig, String> {
+async fn load_ai_config(app: AppHandle) -> Result<AiConfigView, String> {
+    let path = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("ai_config.json");
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = AI_CONFIG_LOCK
+            .lock()
+            .map_err(|_| "AI configuration is unavailable".to_string())?;
+        read_ai_config_view(&path)
+    })
+    .await
+    .map_err(|_| "Could not finish loading the AI configuration".to_string())?
+}
+
+async fn load_ai_config_with_secrets(app: AppHandle) -> Result<AiConfig, String> {
+    load_ai_config_for_use(app, true).await
+}
+
+async fn load_ai_config_for_use(app: AppHandle, include_secrets: bool) -> Result<AiConfig, String> {
     let base_dir = app
         .path()
         .app_local_data_dir()
         .map_err(|e| format!("Failed to get app local data dir: {}", e))?;
     let config_path = base_dir.join("ai_config.json");
-    if !config_path.exists() {
-        return Ok(AiConfig {
-            provider: "ollama".to_string(),
-            endpoint: "http://localhost:11434".to_string(),
-            api_key: String::new(),
-            model: "llama3.1:latest".to_string(),
-            enable_text_specialist: false,
-            enable_image_specialist: false,
-            enable_audio_specialist: false,
-            batch_size: 10,
-        });
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = AI_CONFIG_LOCK
+            .lock()
+            .map_err(|_| "AI configuration is unavailable".to_string())?;
+        load_ai_config_at_path(
+            &config_path,
+            include_secrets,
+            |profile, key| {
+                exhume_agent::auth::save_api_key(profile, key).map_err(|e| e.to_string())
+            },
+            |profile| exhume_agent::auth::load_api_key(profile).map_err(|e| e.to_string()),
+        )
+    })
+    .await
+    .map_err(|_| "Could not finish loading the AI configuration".to_string())?
+}
+
+fn write_ai_config(path: &Path, config: &AiConfig) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("Failed to prepare AI config directory: {error}"))?;
     }
-    let json = std::fs::read_to_string(&config_path)
-        .map_err(|e| format!("Failed to read AI config file: {}", e))?;
-    serde_json::from_str(&json).map_err(|e| format!("Failed to parse AI config: {}", e))
+    let json = serde_json::to_string_pretty(config)
+        .map_err(|e| format!("Failed to serialize AI config: {e}"))?;
+    let sequence = AI_CONFIG_WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_extension(format!("{}.{}.tmp", std::process::id(), sequence));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temporary)
+        .map_err(|error| format!("Failed to prepare AI config file: {error}"))?;
+    let result = (|| {
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)
+    })()
+    .map_err(|error| format!("Failed to write AI config file: {error}"));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+static AI_CONFIG_LOCK: Mutex<()> = Mutex::new(());
+static AI_CONFIG_WRITE_SEQUENCE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Serialize)]
+struct AiConfigView {
+    #[serde(flatten)]
+    config: AiConfig,
+    credential_migration_required: bool,
+}
+
+fn read_ai_config_view(path: &Path) -> Result<AiConfigView, String> {
+    let mut config = read_ai_config_at_path(path)?;
+    let credential_migration_required = !config.api_key.is_empty();
+    config.api_key.clear();
+    Ok(AiConfigView {
+        config,
+        credential_migration_required,
+    })
+}
+
+fn read_ai_config_at_path(config_path: &Path) -> Result<AiConfig, String> {
+    let file = match File::open(config_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AiConfig {
+                provider: "ollama".to_string(),
+                endpoint: "http://localhost:11434".to_string(),
+                api_key: String::new(),
+                model: "llama3.1:latest".to_string(),
+                auth_mode: Default::default(),
+                account_id: None,
+                runtime_path: None,
+                enable_text_specialist: false,
+                enable_image_specialist: false,
+                enable_audio_specialist: false,
+                batch_size: 10,
+            })
+        }
+        Err(error) => return Err(format!("Failed to read AI config file: {error}")),
+    };
+    let mut bytes = Vec::new();
+    file.take(1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Failed to read AI config file: {error}"))?;
+    if bytes.len() > 1024 * 1024 {
+        return Err("AI config file exceeds the size bound".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|error| format!("Failed to parse AI config: {error}"))
+}
+
+/// Only explicit saves and credential-bearing operations may migrate a legacy key.
+/// Secure persistence succeeds before the original settings file is atomically replaced.
+fn save_ai_config_at_path(
+    path: &Path,
+    mut config: AiConfig,
+    mut save_key: impl FnMut(&str, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    if path.exists() {
+        let previous = read_ai_config_at_path(path)?;
+        if config.api_key.is_empty()
+            && config.provider == previous.provider
+            && config.auth_mode == exhume_agent::auth::AuthMode::ApiKey
+            && !matches!(config.provider.as_str(), "ollama" | "copilot")
+            && modules::agents::models::normalized_endpoint(&config.endpoint)
+                .map_err(|error| error.to_string())?
+                != modules::agents::models::normalized_endpoint(&previous.endpoint)
+                    .map_err(|error| error.to_string())?
+        {
+            return Err("The endpoint changed. Enter an API key explicitly for this destination before saving; the saved key will not be reassigned.".into());
+        }
+        if !previous.api_key.is_empty()
+            && (config.api_key.is_empty() || config.provider != previous.provider)
+        {
+            save_key(
+                &format!("thanatology:{}", previous.provider),
+                &previous.api_key,
+            )?;
+        }
+    }
+    if !config.api_key.is_empty() {
+        save_key(&format!("thanatology:{}", config.provider), &config.api_key)?;
+    }
+    config.api_key.clear();
+    write_ai_config(path, &config)
+}
+
+fn load_ai_config_at_path(
+    config_path: &Path,
+    include_secrets: bool,
+    save_key: impl FnOnce(&str, &str) -> Result<(), String>,
+    load_key: impl FnOnce(&str) -> Result<Option<String>, String>,
+) -> Result<AiConfig, String> {
+    let mut config = read_ai_config_at_path(config_path)?;
+    if !include_secrets {
+        config.api_key.clear();
+        return Ok(config);
+    }
+    let profile = format!("thanatology:{}", config.provider);
+    if !config.api_key.is_empty() {
+        save_key(&profile, &config.api_key)?;
+        let mut redacted = config.clone();
+        redacted.api_key.clear();
+        write_ai_config(config_path, &redacted)?;
+    } else if config.auth_mode == exhume_agent::auth::AuthMode::ApiKey
+        && !matches!(config.provider.as_str(), "ollama" | "copilot")
+    {
+        config.api_key = load_key(&profile)?.unwrap_or_default();
+    }
+    Ok(config)
+}
+
+fn load_saved_api_key_at_path(path: &Path, requested: &AiConfig) -> Result<Option<String>, String> {
+    load_saved_api_key_with(
+        path,
+        requested,
+        |profile, key| {
+            exhume_agent::auth::save_api_key(profile, key).map_err(|error| error.to_string())
+        },
+        |profile| exhume_agent::auth::load_api_key(profile).map_err(|error| error.to_string()),
+    )
+}
+
+fn load_saved_api_key_with(
+    path: &Path,
+    requested: &AiConfig,
+    save_key: impl FnOnce(&str, &str) -> Result<(), String>,
+    load_key: impl FnOnce(&str) -> Result<Option<String>, String>,
+) -> Result<Option<String>, String> {
+    let saved = read_ai_config_at_path(path)?;
+    let endpoint = |value: &str| {
+        modules::agents::models::normalized_endpoint(value).map_err(|error| error.to_string())
+    };
+    if requested.auth_mode != exhume_agent::auth::AuthMode::ApiKey
+        || saved.auth_mode != exhume_agent::auth::AuthMode::ApiKey
+        || requested.provider != saved.provider
+        || endpoint(&requested.endpoint)? != endpoint(&saved.endpoint)?
+    {
+        return Err("The provider or endpoint differs from the saved connection. Enter an API key explicitly for this connection; the saved key will not be used for a different destination.".into());
+    }
+    let resolved = load_ai_config_at_path(path, true, save_key, load_key)?;
+    Ok((!resolved.api_key.is_empty()).then_some(resolved.api_key))
 }
 
 #[cfg(test)]
@@ -2595,6 +3185,34 @@ mod lifecycle_tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[tokio::test]
+    async fn startup_stops_abandoned_stages_without_discarding_cases_or_resting_results() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql("CREATE TABLE evidence(id INTEGER PRIMARY KEY,status INTEGER NOT NULL); CREATE TABLE retained_analysis(value TEXT); INSERT INTO retained_analysis VALUES('preserved');")
+            .execute(&pool).await.unwrap();
+        let stages = [-4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6];
+        for (id, stage) in stages.into_iter().enumerate() {
+            sqlx::query("INSERT INTO evidence VALUES(?,?)")
+                .bind(id as i64)
+                .bind(stage)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        assert_eq!(stop_interrupted_lifecycles(&pool).await.unwrap().len(), 4);
+        let after: Vec<i64> = sqlx::query_scalar("SELECT status FROM evidence ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(after, [-4, -3, -1, -1, 0, 1, -1, -1, -1, 5, 6]);
+        let retained: String = sqlx::query_scalar("SELECT value FROM retained_analysis")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(retained, "preserved");
+        assert!(stop_interrupted_lifecycles(&pool).await.unwrap().is_empty());
+    }
 
     static NEXT_TEST_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
@@ -2667,11 +3285,52 @@ mod lifecycle_tests {
         let directory = TestDirectory::new("missing-body-source");
         let missing_path = directory.path().join("disconnected.raw");
 
-        let error = check_disk_image_format(missing_path.to_string_lossy().into_owned())
+        let error = check_disk_image_format_at_path(missing_path.to_string_lossy().into_owned())
             .expect_err("a disconnected evidence source must be returned as an error");
 
         assert!(error.contains("Unable to open evidence source"));
         assert!(error.contains("disconnected.raw"));
+    }
+
+    #[test]
+    fn raw_disk_image_is_still_detected_after_the_exhume_upgrade() {
+        let directory = TestDirectory::new("raw-body-source");
+        let path = directory.path().join("disk.raw");
+        let bytes = [0u8; 1024];
+        std::fs::write(&path, bytes).expect("write raw image");
+
+        let format = check_disk_image_format_at_path(path.to_string_lossy().into_owned())
+            .expect("detect raw image");
+
+        assert_eq!(format, "Raw image format");
+        assert_eq!(std::fs::read(path).expect("read raw image"), bytes);
+    }
+
+    #[test]
+    fn encrypted_ewf_requires_a_password_instead_of_being_detected_as_raw() {
+        let directory = TestDirectory::new("encrypted-body-source");
+        let segments: [(&str, &[u8]); 2] = [
+            (
+                "encrypted.E01",
+                include_bytes!("../tests/fixtures/encrypted.E01"),
+            ),
+            (
+                "encrypted.E02",
+                include_bytes!("../tests/fixtures/encrypted.E02"),
+            ),
+        ];
+        for (name, bytes) in segments {
+            std::fs::write(directory.path().join(name), bytes).expect("write encrypted segment");
+        }
+
+        for (name, bytes) in segments {
+            let path = directory.path().join(name);
+            let error = check_disk_image_format_at_path(path.to_string_lossy().into_owned())
+                .expect_err("encrypted evidence must not fall back to raw");
+
+            assert!(error.contains("requires a password"), "{error}");
+            assert_eq!(std::fs::read(path).expect("read encrypted segment"), bytes);
+        }
     }
 
     #[test]
@@ -2847,6 +3506,9 @@ mod lifecycle_tests {
         for path in [&database_path, &wal_path, &shm_path] {
             std::fs::write(path, b"generated").expect("write generated file");
         }
+        let assets = database_path.with_extension("assets");
+        std::fs::create_dir_all(&assets).expect("create derived cache");
+        std::fs::write(assets.join("verified"), b"recovered media").expect("write derived media");
 
         remove_analysis_database_files(&database_path)
             .await
@@ -2858,6 +3520,7 @@ mod lifecycle_tests {
         assert!(!database_path.exists());
         assert!(!wal_path.exists());
         assert!(!shm_path.exists());
+        assert!(!assets.exists());
 
         std::fs::create_dir(&database_path).expect("create unsafe directory target");
         assert!(remove_analysis_database_files(&database_path)
@@ -3170,6 +3833,7 @@ mod lifecycle_tests {
         let state = ProcessingState {
             tokens: Mutex::new(HashMap::new()),
             lifecycle_operations: Mutex::new(HashSet::new()),
+            asset_requests: Default::default(),
         };
 
         let finished = tauri::async_runtime::spawn(async {});
@@ -3178,6 +3842,7 @@ mod lifecycle_tests {
         state.tokens.lock().expect("state lock").insert(
             20,
             ProcessingEntry {
+                kind: ProcessingTaskKind::Pipeline,
                 cancel: Arc::new(AtomicBool::new(false)),
                 handle: finished,
             },
@@ -3192,6 +3857,7 @@ mod lifecycle_tests {
         state.tokens.lock().expect("state lock").insert(
             21,
             ProcessingEntry {
+                kind: ProcessingTaskKind::Pipeline,
                 cancel: Arc::new(AtomicBool::new(false)),
                 handle: live,
             },
@@ -3221,16 +3887,23 @@ pub fn run(init_migrations: Vec<Migration>) {
     env_logger::Builder::new()
         .filter_level(log::LevelFilter::Info)
         .init();
-    let mut builder = tauri::Builder::default()
+    let builder = tauri::Builder::default()
+        .manage(modules::update_activity::UpdateActivity::default())
+        .manage(modules::th_updater::DesktopUpdaterState::default())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(ImageCredentials::default())
+        .manage(modules::th_partitions::ForensicState::default())
         .manage(modules::th_filesystem::SharedState::default())
         .manage(modules::th_filesystem::MediaServeState::default())
         .manage(modules::th_directory_export::DirectoryExportState::default())
         .manage(ProcessingState {
             tokens: Mutex::new(HashMap::new()),
             lifecycle_operations: Mutex::new(HashSet::new()),
+            asset_requests: Default::default(),
         })
         .manage(modules::th_memory::MemoryExecutionState::default())
         .manage(modules::agents::runtime::AgentRuntimeState::default())
+        .manage(modules::agents::auth::AccountAuthState::default())
         .manage(modules::th_maps::MapDownloadState::default())
         .manage(modules::th_spatiotemporal::SpatiotemporalSessionState::default())
         .register_asynchronous_uri_scheme_protocol("thanatology-media", |ctx, request, responder| {
@@ -3255,7 +3928,15 @@ pub fn run(init_migrations: Vec<Migration>) {
             });
         })
         .on_window_event(|window, event| match event {
+            tauri::WindowEvent::Destroyed => {
+                modules::th_updater::release_window_terminals(window.app_handle(), window.label());
+                modules::agents::auth::cancel_window_sign_ins(window.app_handle(), window.label());
+            }
             tauri::WindowEvent::CloseRequested { api, .. } => {
+                if window.state::<modules::update_activity::UpdateActivity>().is_installing() {
+                    api.prevent_close();
+                    return;
+                }
                 if window.label() != "main" {
                     return;
                 }
@@ -3291,7 +3972,7 @@ pub fn run(init_migrations: Vec<Migration>) {
                                         if let Ok(pool) = open_existing_main_pool(&main_db_path).await {
                                             for eid in active_evidences {
                                                 // Force status to "Stopped/Error" (-1)
-                                                let _ = sqlx::query("UPDATE evidence SET status = -1 WHERE id = ? AND (status = -2 OR (status > 0 AND status < 5))")
+                                                let _ = sqlx::query("UPDATE evidence SET status = -1 WHERE id = ? AND (status = -2 OR (status > 0 AND status <= 5))")
                                                     .bind(eid)
                                                     .execute(&pool)
                                                     .await;
@@ -3319,31 +4000,30 @@ pub fn run(init_migrations: Vec<Migration>) {
         .plugin(tauri_plugin_os::init())
         .plugin(tauri_plugin_pty::init())
         .setup(|app| {
-            let app_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                if let Ok(main_db_path) = main_database_path(&app_handle) {
-                    if let Ok(pool) = open_existing_main_pool(&main_db_path).await {
-                        let result = sqlx::query("UPDATE evidence SET status = -1 WHERE status = -2")
-                            .execute(&pool)
-                            .await;
-                        if let Ok(r) = result {
-                            if r.rows_affected() > 0 {
-                                info!("Startup cleanup: reset {} evidence(s) stuck at status -2 to -1", r.rows_affected());
-                            }
-                        }
-                        pool.close().await;
-                    }
-                }
-            });
+            // Reconcile metadata before the webview can admit new processing.
+            if let Err(error) = tauri::async_runtime::block_on(reconcile_startup_processing(app.handle())) {
+                log::warn!("Could not reconcile interrupted processing: {error}");
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            modules::th_updater::updater_info,
+            modules::th_updater::check_app_update,
+            modules::th_updater::download_app_update,
+            modules::th_updater::install_app_update,
+            modules::th_updater::updater_hold_terminal,
+            modules::th_updater::updater_release_terminal,
             create_case_with_evidence,
             modules::th_evidences::delete_evidences,
             check_evidence_exists,
             get_evidence_source_status,
             check_disk_image_format,
+            disk_image_size,
+            modules::th_image_credentials::get_evidence_container_status,
+            modules::th_image_credentials::unlock_evidence_container,
             discover_partitions,
+            modules::th_partitions::forensic_gpt,
+            modules::th_partitions::cancel_forensic_gpt,
             read_mbr_partition,
             read_gpt_partition,
             process_partitions,
@@ -3373,6 +4053,14 @@ pub fn run(init_migrations: Vec<Migration>) {
             has_evtx_data,
             has_pml_data,
             cancel_processing,
+            modules::th_index::get_processing_coverage,
+            modules::th_artifacts::recovery::get_recovery,
+            modules::th_artifacts::recovery::retry_recovery,
+            modules::th_artifacts::recovery::cancel_recovery,
+            modules::th_artifacts::assets::get_asset_generation,
+            modules::th_artifacts::assets::prepare_attachment,
+            modules::th_artifacts::assets::cancel_attachment,
+            modules::th_artifacts::assets::save_attachment,
             reset_evidence,
             relink_evidence_source_and_reset,
             save_evidence_images,
@@ -3401,11 +4089,28 @@ pub fn run(init_migrations: Vec<Migration>) {
             modules::th_spatiotemporal::set_spatiotemporal_sync,
             modules::th_external_apps::open_external_application,
             modules::th_external_apps::test_external_application,
+            modules::th_terminal::get_terminal_launch_profile,
             modules::agents::investigate_with_agent,
             modules::agents::search_files_for_mention,
             modules::agents::runtime::open_agent_window,
+            modules::agents::auth::list_agent_accounts,
+            modules::agents::auth::delete_agent_api_key,
+            modules::agents::auth::begin_agent_sign_in,
+            modules::agents::auth::complete_agent_sign_in,
+            modules::agents::auth::cancel_agent_sign_in,
+            modules::agents::auth::disconnect_agent_account,
+            modules::agents::auth::list_agent_account_models,
+            modules::agents::models::list_agent_models,
+            modules::agents::auth::import_mistral_agent_account,
+            modules::agents::auth::native_agent_account_action,
             modules::agents::runtime::open_agent_session,
+            modules::agents::runtime::prepare_agent_case,
+            modules::agents::runtime::decide_agent_step,
+            modules::agents::runtime::review_agent_finding,
+            modules::agents::runtime::propose_agent_steps,
             modules::agents::runtime::get_agent_session,
+            modules::agents::runtime::get_agent_progress,
+            modules::agents::runtime::get_agent_report,
             modules::agents::runtime::submit_agent_turn,
             modules::agents::runtime::cancel_agent_turn,
             modules::agents::runtime::respond_agent_approval,
@@ -3417,11 +4122,336 @@ pub fn run(init_migrations: Vec<Migration>) {
         ]);
 
     #[cfg(debug_assertions)]
-    {
-        builder = builder.plugin(tauri_plugin_mcp_bridge::init());
-    }
+    let builder = builder.plugin(tauri_plugin_mcp_bridge::init());
 
     builder
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
+                if code != Some(tauri::RESTART_EXIT_CODE)
+                    && app
+                        .state::<modules::update_activity::UpdateActivity>()
+                        .is_installing()
+                {
+                    api.prevent_exit();
+                }
+            }
+        });
+}
+
+#[cfg(test)]
+mod specialist_credential_tests {
+    use super::*;
+    fn config() -> AiConfig {
+        AiConfig {
+            provider: "openai".into(),
+            endpoint: "https://api.openai.com/v1".into(),
+            api_key: String::new(),
+            model: "selected".into(),
+            auth_mode: exhume_agent::auth::AuthMode::ApiKey,
+            account_id: None,
+            runtime_path: None,
+            enable_text_specialist: true,
+            enable_image_specialist: false,
+            enable_audio_specialist: false,
+            batch_size: 10,
+        }
+    }
+    #[test]
+    fn redacted_config_reads_do_not_access_the_credential_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ai_config.json");
+        for (provider, mode) in [
+            ("openai", exhume_agent::auth::AuthMode::ApiKey),
+            ("openai", exhume_agent::auth::AuthMode::Subscription),
+            ("ollama", exhume_agent::auth::AuthMode::ApiKey),
+        ] {
+            let mut saved = config();
+            saved.provider = provider.into();
+            saved.auth_mode = mode;
+            write_ai_config(&path, &saved).unwrap();
+            let displayed = load_ai_config_at_path(
+                &path,
+                false,
+                |_, _| panic!("display must not save credentials"),
+                |_| panic!("display must not load credentials"),
+            )
+            .unwrap();
+            assert!(displayed.api_key.is_empty());
+            assert_eq!(displayed.provider, provider);
+        }
+    }
+
+    #[test]
+    fn legacy_config_display_defers_migration_until_explicit_use() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ai_config.json");
+        let mut legacy = config();
+        legacy.api_key = "synthetic-legacy-secret".into();
+        write_ai_config(&path, &legacy).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let view = read_ai_config_view(&path).unwrap();
+        assert!(view.credential_migration_required);
+        assert!(view.config.api_key.is_empty());
+        assert!(!serde_json::to_string(&view)
+            .unwrap()
+            .contains("synthetic-legacy-secret"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        load_ai_config_at_path(
+            &path,
+            false,
+            |_, _| panic!("display must not migrate a legacy key"),
+            |_| panic!("display must not read credentials"),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let mut saves = 0;
+        let resolved = load_ai_config_at_path(
+            &path,
+            true,
+            |profile, key| {
+                saves += 1;
+                assert_eq!(profile, "thanatology:openai");
+                assert_eq!(key, "synthetic-legacy-secret");
+                Ok(())
+            },
+            |_| panic!("migration must not reload the key"),
+        )
+        .unwrap();
+        assert_eq!(saves, 1);
+        assert_eq!(resolved.api_key, "synthetic-legacy-secret");
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("synthetic-legacy-secret"));
+        assert!(
+            !read_ai_config_view(&path)
+                .unwrap()
+                .credential_migration_required
+        );
+        load_ai_config_at_path(
+            &path,
+            false,
+            |_, _| panic!("migration must not repeat"),
+            |_| panic!("display must not load credentials"),
+        )
+        .unwrap();
+
+        write_ai_config(&path, &legacy).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let error = load_ai_config_at_path(
+            &path,
+            true,
+            |_, _| Err("Synthetic credential store unavailable".into()),
+            |_| panic!("failed migration must not load credentials"),
+        )
+        .unwrap_err();
+        assert!(!error.contains("synthetic-legacy-secret"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn redacted_save_migrates_legacy_key_and_preserves_original_on_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ai_config.json");
+        let mut legacy = config();
+        legacy.api_key = "synthetic-legacy-secret".into();
+        write_ai_config(&path, &legacy).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut requested = legacy.clone();
+        requested.api_key.clear();
+        requested.model = "updated-selection".into();
+        assert!(save_ai_config_at_path(&path, requested.clone(), |_, _| {
+            Err("Synthetic secure-store denial".into())
+        })
+        .is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let mut saves = 0;
+        save_ai_config_at_path(&path, requested, |profile, key| {
+            saves += 1;
+            assert_eq!(profile, "thanatology:openai");
+            assert_eq!(key, "synthetic-legacy-secret");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(saves, 1);
+        let saved = read_ai_config_at_path(&path).unwrap();
+        assert!(saved.api_key.is_empty());
+        assert_eq!(saved.model, "updated-selection");
+    }
+
+    #[test]
+    fn switching_provider_preserves_legacy_key_under_its_original_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ai_config.json");
+        let mut legacy = config();
+        legacy.api_key = "synthetic-legacy-secret".into();
+        write_ai_config(&path, &legacy).unwrap();
+        let mut requested = config();
+        requested.provider = "ollama".into();
+        requested.endpoint = "http://localhost:11434".into();
+        save_ai_config_at_path(&path, requested, |profile, key| {
+            assert_eq!(profile, "thanatology:openai");
+            assert_eq!(key, "synthetic-legacy-secret");
+            Ok(())
+        })
+        .unwrap();
+        let saved = read_ai_config_at_path(&path).unwrap();
+        assert_eq!(saved.provider, "ollama");
+        assert!(saved.api_key.is_empty());
+    }
+
+    #[test]
+    fn saved_key_migration_validates_destination_before_touching_credentials() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ai_config.json");
+        let mut legacy = config();
+        legacy.api_key = "synthetic-legacy-secret".into();
+        write_ai_config(&path, &legacy).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut requested = config();
+        requested.endpoint = "https://other.invalid/v1".into();
+        assert!(
+            save_ai_config_at_path(&path, requested.clone(), |_, _| panic!(
+                "changed endpoint must not migrate or rebind a key"
+            ))
+            .is_err()
+        );
+        for candidate in [
+            requested,
+            {
+                let mut other = config();
+                other.provider = "mistral".into();
+                other
+            },
+            {
+                let mut other = config();
+                other.auth_mode = exhume_agent::auth::AuthMode::Subscription;
+                other
+            },
+        ] {
+            assert!(load_saved_api_key_with(
+                &path,
+                &candidate,
+                |_, _| panic!("mismatch must not migrate a key"),
+                |_| panic!("mismatch must not read credentials"),
+            )
+            .is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+        let mut normalized = config();
+        normalized.endpoint = "https://API.OPENAI.COM:443/v1/".into();
+        let key = load_saved_api_key_with(
+            &path,
+            &normalized,
+            |profile, key| {
+                assert_eq!(profile, "thanatology:openai");
+                assert_eq!(key, "synthetic-legacy-secret");
+                Ok(())
+            },
+            |_| panic!("migrated key need not be read again"),
+        )
+        .unwrap();
+        assert_eq!(key.as_deref(), Some("synthetic-legacy-secret"));
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("synthetic-legacy-secret"));
+    }
+
+    #[test]
+    fn saving_cannot_overwrite_an_unreadable_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ai_config.json");
+        let original = b"{ invalid configuration";
+        std::fs::write(&path, original).unwrap();
+        assert!(save_ai_config_at_path(&path, config(), |_, _| panic!(
+            "invalid config must fail before credential access"
+        ))
+        .is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn internal_config_reads_resolve_credentials_only_for_api_cloud_connections() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ai_config.json");
+        write_ai_config(&path, &config()).unwrap();
+        let resolved = load_ai_config_at_path(
+            &path,
+            true,
+            |_, _| panic!("existing key must not be rewritten"),
+            |profile| {
+                assert_eq!(profile, "thanatology:openai");
+                Ok(Some("synthetic-saved-secret".into()))
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved.api_key, "synthetic-saved-secret");
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("synthetic-saved-secret"));
+        for (provider, mode) in [
+            ("openai", exhume_agent::auth::AuthMode::Subscription),
+            ("ollama", exhume_agent::auth::AuthMode::ApiKey),
+            ("copilot", exhume_agent::auth::AuthMode::ApiKey),
+        ] {
+            let mut saved = config();
+            saved.provider = provider.into();
+            saved.auth_mode = mode;
+            write_ai_config(&path, &saved).unwrap();
+            assert!(load_ai_config_at_path(
+                &path,
+                true,
+                |_, _| panic!("must not save credentials"),
+                |_| panic!("must not load an API key for this connection"),
+            )
+            .unwrap()
+            .api_key
+            .is_empty());
+        }
+    }
+    #[test]
+    fn sanitized_renderer_config_resolves_only_its_saved_provider_key() {
+        let resolved = resolve_specialist_credentials_with(config(), |profile| {
+            assert_eq!(profile, "thanatology:openai");
+            Ok(Some("synthetic-secret".into()))
+        })
+        .unwrap();
+        assert_eq!(resolved.api_key, "synthetic-secret");
+        assert!(!format!("{resolved:?}").contains("synthetic-secret"));
+        assert!(resolve_specialist_credentials_with(config(), |_| Ok(None)).is_err());
+    }
+    #[test]
+    fn disabled_local_and_subscription_modes_never_load_cloud_keys() {
+        let mut disabled = config();
+        disabled.enable_text_specialist = false;
+        disabled.auth_mode = exhume_agent::auth::AuthMode::Subscription;
+        assert!(
+            resolve_specialist_credentials_with(disabled, |_| panic!("must not read secrets"))
+                .is_ok()
+        );
+        let mut local = config();
+        local.provider = "copilot".into();
+        assert!(
+            resolve_specialist_credentials_with(local, |_| panic!("must not read secrets")).is_ok()
+        );
+        let mut account = config();
+        account.auth_mode = exhume_agent::auth::AuthMode::Subscription;
+        assert!(
+            resolve_specialist_credentials_with(account, |_| panic!("must not read secrets"))
+                .is_err()
+        );
+        let mut other = config();
+        other.provider = "mistral".into();
+        assert!(
+            resolve_specialist_credentials_with(other, |_| panic!("must not read secrets"))
+                .is_err()
+        );
+        let mut custom = config();
+        custom.endpoint = "https://other.invalid/v1".into();
+        assert!(
+            resolve_specialist_credentials_with(custom, |_| panic!("must not read secrets"))
+                .is_err()
+        );
+    }
 }

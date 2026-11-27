@@ -1,21 +1,22 @@
 import * as React from "react";
-import { Box, CircularProgress, Stack, Typography } from "@mui/material";
+import { Box, CircularProgress, Stack, Typography, IconButton, Tooltip } from "@mui/material";
 
-import { unixToISO8601UTCString } from "../../../../common/UnixToUTC";
-import type { DiscussionMessageRow } from "../../../../../../dbutils/types";
+import { recordedTimestamp, type DiscussionMessageView } from "../../../../../../dbutils/discussionModel";
+import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
+import MessageContent from "./MessageContent";
+import MessageStatus from "./MessageStatus";
 import MediaAttachmentPreview from "./MediaAttachmentPreview";
 
 interface BubbleThreadProps {
-  messages: DiscussionMessageRow[];
+  messages: DiscussionMessageView[];
   loading?: boolean;
   selectedMessageId: number | null;
-  onSelectMessage: (message: DiscussionMessageRow) => void;
+  onSelectMessage: (message: DiscussionMessageView) => void;
 }
 
-function directionOf(message: DiscussionMessageRow) {
+function directionOf(message: DiscussionMessageView) {
   if (
-    message.type_family === "service_or_system" ||
-    message.type_family === "reaction"
+    message.presentation.system
   ) {
     return "system";
   }
@@ -24,7 +25,7 @@ function directionOf(message: DiscussionMessageRow) {
   return "unknown";
 }
 
-function bodyFallback(message: DiscussionMessageRow) {
+function bodyFallback(message: DiscussionMessageView) {
   if (message.type_family === "reaction") return "Reaction";
   if (message.type_family === "link_preview") return "Link preview";
   if (message.type_family === "media_reference") return "Media reference";
@@ -32,7 +33,7 @@ function bodyFallback(message: DiscussionMessageRow) {
 }
 
 function timestampLabel(value: number | null) {
-  return value ? unixToISO8601UTCString(value) : "";
+  return value == null ? "" : recordedTimestamp({ unix_ms: value }) ?? "Unrecognized timestamp";
 }
 
 function MessageBubble({
@@ -40,20 +41,31 @@ function MessageBubble({
   selected,
   onSelect,
 }: {
-  message: DiscussionMessageRow;
+  message: DiscussionMessageView;
   selected: boolean;
-  onSelect: (message: DiscussionMessageRow) => void;
+  onSelect: (message: DiscussionMessageView) => void;
 }) {
   const direction = directionOf(message);
   const outgoing = direction === "outgoing";
   const system = direction === "system";
   const body = message.text || bodyFallback(message);
+  const inspect = (event: React.MouseEvent) => {
+    if (event.target instanceof Element && event.target.closest("button, a, audio, video, input, summary, img, [role='button']")) return;
+    if (window.getSelection()?.toString()) return;
+    onSelect(message);
+  };
+  const detailsButton = <Tooltip title="Inspect record">
+    <IconButton size="small" aria-label={system ? "Inspect conversation event" : "Inspect message"}
+      onClick={(event) => { event.stopPropagation(); onSelect(message); }} sx={{ color: "inherit", p: 0.25 }}>
+      <InfoOutlinedIcon sx={{ fontSize: 16 }} />
+    </IconButton>
+  </Tooltip>;
 
   if (system) {
     return (
       <Box sx={{ display: "flex", justifyContent: "center", my: 1 }}>
         <Box
-          onClick={() => onSelect(message)}
+          onClick={inspect}
           sx={{
             px: 1.25,
             py: 0.5,
@@ -64,9 +76,12 @@ function MessageBubble({
             cursor: "pointer",
           }}
         >
-          <Typography variant="caption" sx={{ color: "text.secondary" }}>
-            {body}
-          </Typography>
+          <MessageContent message={message} />
+          {!message.text && <Typography variant="body2">{body}</Typography>}
+          <Stack direction="row" sx={{ mt: 0.5, gap: 1, alignItems: "center", justifyContent: "center", color: "text.secondary" }}>
+            <Typography variant="caption">{timestampLabel(message.timestamp_ms)}</Typography>
+            {detailsButton}
+          </Stack>
         </Box>
       </Box>
     );
@@ -81,7 +96,7 @@ function MessageBubble({
       }}
     >
       <Box
-        onClick={() => onSelect(message)}
+        onClick={inspect}
         sx={{
           maxWidth: { xs: "88%", md: "72%" },
           minWidth: 120,
@@ -118,24 +133,13 @@ function MessageBubble({
           </Typography>
         ) : null}
 
-        {message.text ? (
-          <Typography
-            variant="body2"
-            sx={{
-              whiteSpace: "pre-wrap",
-              overflowWrap: "anywhere",
-              lineHeight: 1.45,
-            }}
-          >
-            {message.text}
-          </Typography>
-        ) : null}
+        <MessageContent message={message}>
+          {message.attachments.map((attachment) => (
+            <MediaAttachmentPreview key={attachment.id} attachment={attachment} />
+          ))}
+        </MessageContent>
 
-        {message.attachments.map((attachment) => (
-          <MediaAttachmentPreview key={attachment.id} attachment={attachment} />
-        ))}
-
-        {!message.text && message.attachments.length === 0 ? (
+        {!message.text && !message.presentation.poll && message.attachments.length === 0 ? (
           <Typography variant="body2">{body}</Typography>
         ) : null}
 
@@ -146,8 +150,10 @@ function MessageBubble({
             gap: 0.75,
             justifyContent: "flex-end",
             alignItems: "center",
+            flexWrap: "wrap",
           }}
         >
+          <MessageStatus receipt={message.presentation.receipt} />
           <Typography
             variant="caption"
             sx={{
@@ -156,6 +162,7 @@ function MessageBubble({
           >
             {timestampLabel(message.timestamp_ms)}
           </Typography>
+          {detailsButton}
         </Stack>
       </Box>
     </Box>

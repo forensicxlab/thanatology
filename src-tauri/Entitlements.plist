@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!--
+    Bundles are signed with the hardened runtime. Without this entitlement
+    macOS denies camera access silently: no TCC prompt is shown and the app
+    never appears under Privacy & Security > Camera.
+  -->
+  <key>com.apple.security.device.camera</key>
+  <true/>
+</dict>
+</plist>

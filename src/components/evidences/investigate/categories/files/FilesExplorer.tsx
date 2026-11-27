@@ -31,6 +31,18 @@ import DirectoryExportDialog, {
   type DirectoryExportSource,
 } from "./DirectoryExportDialog";
 import FileDataGrid from "./FilesDataGrid";
+import {
+  readViewValue,
+  usePersistedViewState,
+  writeViewValue,
+  type ViewScope,
+} from "../../../../../store/viewStateStore";
+import {
+  EMPTY_FILTER_MODEL,
+  FilteredChip,
+  isFilterModelActive,
+  sanitizeFilterModel,
+} from "../common/persistentGrid";
 
 interface FilesExplorerProps {
   evidenceId: number;
@@ -41,7 +53,6 @@ interface FilesExplorerProps {
 const ROOT_ITEM_ID = "__filesystem_root__";
 const LOADING_ITEM_PREFIX = "__filesystem_loading__:";
 const MAX_TRAIL_CACHE_ENTRIES = 256;
-const EMPTY_FILTER_MODEL: GridFilterModel = { items: [] };
 const ROOT_TREE_ITEM: FilesystemTreeItem = {
   id: ROOT_ITEM_ID,
   fileId: null,
@@ -56,19 +67,86 @@ const ROOT_TREE_ITEM: FilesystemTreeItem = {
   itemKind: "root",
 };
 
+/** Where the investigator was in the tree; row ids stay valid until the analysis DB is rebuilt, which purges this. */
+type FilesLocation = {
+  selectedItemId: string;
+  gridScopeItemId: string;
+  expandedItems: string[];
+  /** Tree items of the selection and grid scope, so both apply before the tree loads. */
+  selectedItem: FilesystemTreeItem | null;
+  scopeItem: FilesystemTreeItem | null;
+};
+
+const ROOT_LOCATION: FilesLocation = {
+  selectedItemId: ROOT_ITEM_ID,
+  gridScopeItemId: ROOT_ITEM_ID,
+  expandedItems: [ROOT_ITEM_ID],
+  selectedItem: null,
+  scopeItem: null,
+};
+
+function isTreeItem(value: unknown): value is FilesystemTreeItem {
+  const item = value as FilesystemTreeItem | null;
+  return !!item && typeof item.id === "string" && typeof item.pathKey === "string";
+}
+
+function sanitizeLocation(stored: unknown): FilesLocation | undefined {
+  const value = stored as FilesLocation | null;
+  if (
+    !value ||
+    typeof value.selectedItemId !== "string" ||
+    typeof value.gridScopeItemId !== "string" ||
+    !Array.isArray(value.expandedItems)
+  ) {
+    return undefined;
+  }
+  return {
+    selectedItemId: value.selectedItemId,
+    gridScopeItemId: value.gridScopeItemId,
+    expandedItems: value.expandedItems.filter((id): id is string => typeof id === "string"),
+    selectedItem: isTreeItem(value.selectedItem) ? value.selectedItem : null,
+    scopeItem: isTreeItem(value.scopeItem) ? value.scopeItem : null,
+  };
+}
+
+function restoreLocation(scope: ViewScope): FilesLocation {
+  return readViewValue(scope, "location", sanitizeLocation) ?? ROOT_LOCATION;
+}
+
+function seededTreeItems(location: FilesLocation): Record<string, FilesystemTreeItem> {
+  const items: Record<string, FilesystemTreeItem> = { [ROOT_ITEM_ID]: ROOT_TREE_ITEM };
+  for (const item of [location.scopeItem, location.selectedItem]) {
+    if (item && item.id !== ROOT_ITEM_ID) items[item.id] = item;
+  }
+  return items;
+}
+
 const FilesExplorer: React.FC<FilesExplorerProps> = ({
   evidenceId,
   partitionId,
   revealFile,
 }) => {
-  const [selectedItemId, setSelectedItemId] = React.useState(ROOT_ITEM_ID);
-  const [gridScopeItemId, setGridScopeItemId] = React.useState(ROOT_ITEM_ID);
-  const [expandedItems, setExpandedItems] = React.useState<string[]>([ROOT_ITEM_ID]);
-  const [filterModel, setFilterModel] = React.useState<GridFilterModel>(EMPTY_FILTER_MODEL);
+  const viewScope = React.useMemo<ViewScope>(
+    () => ({ evidenceId, partitionId, viewId: "files" }),
+    [evidenceId, partitionId],
+  );
+  const viewScopeKey = `${evidenceId}:${partitionId}`;
+  const [initialLocation] = React.useState(() => restoreLocation(viewScope));
+  const [selectedItemId, setSelectedItemId] = React.useState(initialLocation.selectedItemId);
+  const [gridScopeItemId, setGridScopeItemId] = React.useState(initialLocation.gridScopeItemId);
+  const [expandedItems, setExpandedItems] = React.useState<string[]>(initialLocation.expandedItems);
+  // Scope the current location state belongs to; guards the persist effect.
+  const [locationScopeKey, setLocationScopeKey] = React.useState(viewScopeKey);
+  const [filterModel, setFilterModel] = usePersistedViewState<GridFilterModel>(
+    viewScope,
+    "filterModel",
+    EMPTY_FILTER_MODEL,
+    sanitizeFilterModel,
+  );
   const [treeError, setTreeError] = React.useState<string | null>(null);
-  const [treeItems, setTreeItems] = React.useState<Record<string, FilesystemTreeItem>>({
-    [ROOT_ITEM_ID]: ROOT_TREE_ITEM,
-  });
+  const [treeItems, setTreeItems] = React.useState<Record<string, FilesystemTreeItem>>(() =>
+    seededTreeItems(initialLocation),
+  );
   const [childrenByParent, setChildrenByParent] = React.useState<Record<string, string[]>>({});
   const [loadedParents, setLoadedParents] = React.useState<Record<string, boolean>>({});
   const [loadingParents, setLoadingParents] = React.useState<Record<string, boolean>>({});
@@ -133,19 +211,21 @@ const FilesExplorer: React.FC<FilesExplorerProps> = ({
     [evidenceId, partitionId],
   );
 
-  // Reset when evidence/partition changes
+  // Evidence/partition change: restore that partition's remembered location.
+  // Filters follow the scope through usePersistedViewState.
   React.useEffect(() => {
     const generation = scopeGenerationRef.current + 1;
     scopeGenerationRef.current = generation;
     trailRequestRef.current += 1;
     pendingScrollRef.current = null;
     trailLoadsRef.current.clear();
-    setSelectedItemId(ROOT_ITEM_ID);
-    setGridScopeItemId(ROOT_ITEM_ID);
-    setExpandedItems([ROOT_ITEM_ID]);
-    setFilterModel(EMPTY_FILTER_MODEL);
+    const location = restoreLocation(viewScope);
+    setSelectedItemId(location.selectedItemId);
+    setGridScopeItemId(location.gridScopeItemId);
+    setExpandedItems(location.expandedItems);
+    setLocationScopeKey(viewScopeKey);
     setTreeError(null);
-    setTreeItems({ [ROOT_ITEM_ID]: ROOT_TREE_ITEM });
+    setTreeItems(seededTreeItems(location));
     setChildrenByParent({});
     setLoadedParents({});
     setLoadingParents({});
@@ -157,7 +237,28 @@ const FilesExplorer: React.FC<FilesExplorerProps> = ({
       }
       trailRequestRef.current += 1;
     };
-  }, [evidenceId, partitionId]);
+  }, [viewScope, viewScopeKey]);
+
+  React.useEffect(() => {
+    if (locationScopeKey !== viewScopeKey) return;
+    const selectedItem = treeItems[selectedItemId];
+    const scopeItem = treeItems[gridScopeItemId];
+    writeViewValue(viewScope, "location", {
+      selectedItemId,
+      gridScopeItemId,
+      expandedItems: expandedItems.filter((id) => !id.startsWith(LOADING_ITEM_PREFIX)),
+      selectedItem: selectedItem && selectedItem.id !== ROOT_ITEM_ID ? selectedItem : null,
+      scopeItem: scopeItem && scopeItem.id !== ROOT_ITEM_ID ? scopeItem : null,
+    } satisfies FilesLocation);
+  }, [
+    expandedItems,
+    gridScopeItemId,
+    locationScopeKey,
+    selectedItemId,
+    treeItems,
+    viewScope,
+    viewScopeKey,
+  ]);
 
   // Boot: load root children
   React.useEffect(() => {
@@ -200,7 +301,12 @@ const FilesExplorer: React.FC<FilesExplorerProps> = ({
   const revealTreeFile = React.useCallback(
     async (
       fileId: number,
-      options: { updateGridScope: boolean; scrollIntoView: boolean },
+      options: {
+        updateGridScope: boolean;
+        scrollIntoView: boolean;
+        /** Restoring a remembered location: fall back to the root silently. */
+        quiet?: boolean;
+      },
     ) => {
       const requestId = trailRequestRef.current + 1;
       trailRequestRef.current = requestId;
@@ -276,12 +382,32 @@ const FilesExplorer: React.FC<FilesExplorerProps> = ({
           scopeGenerationRef.current === generation &&
           trailRequestRef.current === requestId
         ) {
-          setTreeError(reason instanceof Error ? reason.message : String(reason));
+          if (options.quiet) {
+            setSelectedItemId(ROOT_ITEM_ID);
+            setGridScopeItemId(ROOT_ITEM_ID);
+          } else {
+            setTreeError(reason instanceof Error ? reason.message : String(reason));
+          }
         }
       }
     },
     [loadFilesystemTrail],
   );
+
+  // Bring a restored selection into view (materialises its ancestor chain).
+  // An explicit reveal request takes precedence.
+  const restoredRevealDone = React.useRef(false);
+  React.useEffect(() => {
+    if (restoredRevealDone.current) return;
+    restoredRevealDone.current = true;
+    const fileId = initialLocation.selectedItem?.fileId;
+    if (revealFile || fileId == null) return;
+    void revealTreeFile(fileId, {
+      updateGridScope: false,
+      scrollIntoView: true,
+      quiet: true,
+    });
+  }, [initialLocation, revealFile, revealTreeFile]);
 
   // A result can reveal one exact indexed file without materializing unrelated
   // branches. Normal lazy loading supplies siblings after its chain is merged.
@@ -611,6 +737,10 @@ const FilesExplorer: React.FC<FilesExplorerProps> = ({
           >
             <Typography variant="subtitle2">Contents</Typography>
             <Stack direction="row" spacing={0.75} sx={{ alignItems: "center" }}>
+              <FilteredChip
+                active={isFilterModelActive(filterModel)}
+                onClear={() => setFilterModel(EMPTY_FILTER_MODEL)}
+              />
               <Tooltip
                 title={
                   directoryExportSource
@@ -667,6 +797,8 @@ const FilesExplorer: React.FC<FilesExplorerProps> = ({
               onRowActivate={handleGridRowActivate}
               filterModel={filterModel}
               onFilterModelChange={setFilterModel}
+              filtersActive={isFilterModelActive(filterModel)}
+              onClearFilters={() => setFilterModel(EMPTY_FILTER_MODEL)}
               scope={gridScope}
               listingMode={gridListingMode}
             />

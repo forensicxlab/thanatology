@@ -5,6 +5,7 @@ import {
   GridRowParams,
   useGridApiRef,
 } from "@mui/x-data-grid-pro";
+import { FilteredBar, usePersistentDataGrid } from "../common/persistentGrid";
 import { Alert, Box, CircularProgress, Tooltip, Typography } from "@mui/material";
 import { getIosNotes } from "../../../../../dbutils/sqlite";
 import { IosNoteRow } from "../../../../../dbutils/types";
@@ -19,6 +20,13 @@ interface NotesGridProps {
 
 export default function NotesGrid({ evidenceId, partitionId }: NotesGridProps) {
   const apiRef = useGridApiRef();
+  const grid = usePersistentDataGrid({
+    evidenceId,
+    partitionId,
+    viewId: "mobile.notes",
+    defaultSort: [{ field: "modified_ms", sort: "desc" }],
+    defaultPagination: { page: 0, pageSize: 50 },
+  });
   const { start, end } = useTimeFilter();
   const [rows, setRows] = React.useState<IosNoteRow[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -70,6 +78,10 @@ export default function NotesGrid({ evidenceId, partitionId }: NotesGridProps) {
     ],
     [],
   );
+  const layoutColumns = React.useMemo(
+    () => grid.layout.applyLayout(columns),
+    [columns, grid.layout.applyLayout],
+  );
 
   if (error) return <Alert severity="error">Failed to load notes: {error}</Alert>;
   if (loading) {
@@ -96,20 +108,19 @@ export default function NotesGrid({ evidenceId, partitionId }: NotesGridProps) {
   return (
     <Box sx={{ display: "flex", flexDirection: "column", width: "100%", flexGrow: 1, minHeight: 0 }}>
       <TimeFilterBanner noun="notes" timestampLabel="created or modified time" />
+      <FilteredBar active={grid.filtered} onClear={grid.clearFilters} />
       <DataGridPro
+        key={grid.layout.key}
         apiRef={apiRef}
+        {...grid.gridProps}
         rows={rows}
-        columns={columns}
+        columns={layoutColumns}
         getRowId={(r) => r.id}
         density="compact"
         showToolbar
         disableRowSelectionOnClick
         pagination
         pageSizeOptions={[25, 50, 100, 250]}
-        initialState={{
-          pagination: { paginationModel: { pageSize: 50, page: 0 } },
-          sorting: { sortModel: [{ field: "modified_ms", sort: "desc" }] },
-        }}
         getDetailPanelContent={(params: GridRowParams<IosNoteRow>) => (
           <IosJsonDetailPanel jsonRaw={params.row.json} />
         )}

@@ -20,6 +20,7 @@ pub struct AgentConfig {
     pub api_key: String,
 }
 
+#[derive(Default)]
 pub struct AgentManager;
 
 impl AgentManager {

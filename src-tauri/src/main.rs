@@ -4,8 +4,11 @@
 use tauri_plugin_sql::{Migration, MigrationKind};
 
 fn main() {
-    // A vector of migrations that will run in ascending order by version.
-    let init_migrations = vec![
+    thanatology_lib::run(database_migrations());
+}
+
+fn database_migrations() -> Vec<Migration> {
+    vec![
         // Migration 1: Create users table.
         Migration {
             version: 1,
@@ -183,7 +186,136 @@ fn main() {
             "#,
             kind: MigrationKind::Up,
         },
-    ];
+        // Migration 10: Investigator tags and comments on files and parsed
+        // artefacts. Stored here rather than in evidences/<id>.db so they
+        // survive re-processing, which deletes that database and regenerates
+        // its row ids. `locator` is the stable identity used to re-resolve an
+        // item after re-processing; `item_ref` is the row id when annotated.
+        Migration {
+            version: 10,
+            description: "create_investigation_annotations",
+            sql: r#"
+                CREATE TABLE IF NOT EXISTS investigation_tags (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    case_id    INTEGER NOT NULL,
+                    name       TEXT    NOT NULL CHECK (LENGTH(TRIM(name)) BETWEEN 1 AND 64),
+                    color      TEXT    NOT NULL DEFAULT 'default'
+                                       CHECK (color IN ('default', 'primary', 'secondary', 'error', 'warning', 'info', 'success')),
+                    created_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                    FOREIGN KEY (case_id) REFERENCES cases(id) ON DELETE CASCADE
+                );
 
-    thanatology_lib::run(init_migrations);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_investigation_tags_case_name
+                    ON investigation_tags (case_id, name COLLATE NOCASE);
+
+                CREATE TABLE IF NOT EXISTS annotated_items (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    evidence_id  INTEGER NOT NULL,
+                    partition_id INTEGER NOT NULL,
+                    item_kind    TEXT    NOT NULL CHECK (item_kind IN ('file', 'artifact')),
+                    item_ref     INTEGER NOT NULL,
+                    locator      TEXT    NOT NULL,
+                    label        TEXT    NOT NULL,
+                    snapshot     TEXT,
+                    created_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                    UNIQUE (evidence_id, partition_id, item_kind, locator),
+                    FOREIGN KEY (evidence_id) REFERENCES evidence(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS annotated_item_tags (
+                    item_id    INTEGER NOT NULL,
+                    tag_id     INTEGER NOT NULL,
+                    created_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                    PRIMARY KEY (item_id, tag_id),
+                    FOREIGN KEY (item_id) REFERENCES annotated_items(id) ON DELETE CASCADE,
+                    FOREIGN KEY (tag_id) REFERENCES investigation_tags(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_annotated_item_tags_tag
+                    ON annotated_item_tags (tag_id, item_id);
+
+                CREATE TABLE IF NOT EXISTS annotated_item_comments (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    item_id    INTEGER NOT NULL,
+                    body       TEXT    NOT NULL CHECK (LENGTH(TRIM(body)) BETWEEN 1 AND 10000),
+                    created_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                    updated_at TEXT,
+                    FOREIGN KEY (item_id) REFERENCES annotated_items(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_annotated_item_comments_item
+                    ON annotated_item_comments (item_id, id);
+            "#,
+            kind: MigrationKind::Up,
+        },
+    ]
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+    use sha2::{Digest, Sha384};
+
+    #[tokio::test]
+    async fn upgrades_26_1_0_cases_without_changing_applied_migrations() {
+        // SHA-384 checksums read from the released v26.1.0 migration source.
+        let released_checksums = [
+            "1c8231ef80fa8698979694bc9f3445dc23331dba5df13635cd814f665efa2d2371b6f10bc7e7b1d6e317351d01005adc",
+            "deade1182fc4a2c0b58843278689e05d7d643a4f4b1769c4dedb38ab32d8c0ef6536ac1d84349cda46b02e106098ec9b",
+            "d13ca1114c392d23d545715ce0f9a365577f7626479695712f39ab8b6b466d7dcce5fbe0419b54a3fed774052176e8ca",
+            "2825a691a2f5b2d7708c07a600287871b79aa59fe98e3a0bea3457ba50449757abea03c3de374bc506b85fbeadf0f877",
+            "cb62894344e4f8cf599c974a051b296773694df1a1086d6edb0bef1ae4c29957707825c352b95f81b0d96cd730978d67",
+            "9211b66bdb62918e1a7db6c381e0c5e27787b1476fa968734f34a18a33f95658394c4dd10d42ffc3a033075949d578af",
+            "282d3ab85392ed7db03273548afb84d95c4d270a8b1138d870657a55136fb8e6b4d013f572fec10c63b64615c5574230",
+            "dafc671e930be07b3bb1a87dd5836352e447c0b10ef8cb36d50b9cfe0f41b146577307ca2c06a76101dae69dd6a43bbe",
+            "261447b38b1fd812b9bf9c72bc6a248b87bc663ba72bdb8602bb178777808701a450166a9f102731b807f30531f6ce0f",
+        ];
+        let definitions = database_migrations();
+        let old = tempfile::tempdir().unwrap();
+        let current = tempfile::tempdir().unwrap();
+        for (index, migration) in definitions.iter().enumerate() {
+            let filename = format!("{}_{}.sql", migration.version, migration.description);
+            std::fs::write(current.path().join(&filename), migration.sql).unwrap();
+            if index < released_checksums.len() {
+                assert_eq!(
+                    format!("{:x}", Sha384::digest(migration.sql.as_bytes())),
+                    released_checksums[index]
+                );
+                std::fs::write(old.path().join(filename), migration.sql).unwrap();
+            }
+        }
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate::Migrator::new(old.path())
+            .await
+            .unwrap()
+            .run(&pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql("INSERT INTO users(id,name) VALUES(1,'Migration QA'); INSERT INTO cases(id,name,description) VALUES(1,'Preserved case','Fixture'); INSERT INTO evidence(id,case_id,name,type,path,description) VALUES(1,1,'Preserved evidence','Physical Disk image','/fixture/image','Fixture'); INSERT INTO case_collaborators VALUES(1,1);")
+            .execute(&pool).await.unwrap();
+        let upgrade = sqlx::migrate::Migrator::new(current.path()).await.unwrap();
+        upgrade.run(&pool).await.unwrap();
+        upgrade.run(&pool).await.unwrap();
+        let version: i64 =
+            sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success=1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(version, definitions.last().unwrap().version);
+        let preserved: (String, String, String) = sqlx::query_as("SELECT u.name,c.name,e.name FROM case_collaborators cc JOIN users u ON u.id=cc.user_id JOIN cases c ON c.id=cc.case_id JOIN evidence e ON e.case_id=c.id")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(
+            preserved,
+            (
+                "Migration QA".into(),
+                "Preserved case".into(),
+                "Preserved evidence".into()
+            )
+        );
+        let tags: i64 = sqlx::query_scalar("SELECT count(*) FROM investigation_tags")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(tags, 0);
+    }
 }

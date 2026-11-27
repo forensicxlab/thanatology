@@ -14,6 +14,22 @@ import {
 import type { File } from "../../../../../dbutils/types";
 import { useTimeFilter } from "../../../../../store/timeFilterStore";
 import TimeFilterBanner from "../../TimeFilterBanner";
+import { usePersistedViewState } from "../../../../../store/viewStateStore";
+import { FilteredChip } from "../common/persistentGrid";
+
+const ALL_MEDIA_TYPES: MediaTypeFilter = { images: true, videos: true, audio: true };
+const sanitizeText = (stored: unknown) => (typeof stored === "string" ? stored : undefined);
+const sanitizePage = (stored: unknown) =>
+  typeof stored === "number" && Number.isInteger(stored) && stored >= 0 ? stored : undefined;
+const sanitizeTypes = (stored: unknown): MediaTypeFilter | undefined => {
+  const value = stored as MediaTypeFilter | null;
+  return value &&
+    typeof value.images === "boolean" &&
+    typeof value.videos === "boolean" &&
+    typeof value.audio === "boolean"
+    ? value
+    : undefined;
+};
 
 /* ─── helpers ─────────────────────────────────────────────────────── */
 
@@ -42,18 +58,23 @@ interface MediaProps {
 
 const Media: React.FC<MediaProps> = ({ evidenceId, partitionId }) => {
   const { start: tfStart, end: tfEnd, fileTimeField } = useTimeFilter();
-  // Filter state
-  const [searchText, setSearchText] = useState("");
-  const [typeFilter, setTypeFilter] = useState<MediaTypeFilter>({
-    images: true,
-    videos: true,
-    audio: true,
-  });
+  const viewScope = useMemo(
+    () => ({ evidenceId, partitionId, viewId: "media.files" }),
+    [evidenceId, partitionId],
+  );
+  // Filter state (remembered per evidence and partition)
+  const [searchText, setSearchText] = usePersistedViewState(viewScope, "search", "", sanitizeText);
+  const [typeFilter, setTypeFilter] = usePersistedViewState<MediaTypeFilter>(
+    viewScope,
+    "types",
+    ALL_MEDIA_TYPES,
+    sanitizeTypes,
+  );
 
   // Data state
   const [files, setFiles] = useState<File[]>([]);
   const [rowCount, setRowCount] = useState(0);
-  const [page, setPage] = useState(0);
+  const [page, setPage] = usePersistedViewState(viewScope, "page", 0, sanitizePage);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [stats, setStats] = useState<MediaStats>({ images: 0, videos: 0, audio: 0, total: 0 });
@@ -65,10 +86,12 @@ const Media: React.FC<MediaProps> = ({ evidenceId, partitionId }) => {
 
   // Debounce timer
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [debouncedSearch, setDebouncedSearch] = useState("");
+  // The remembered search applies immediately; later edits are debounced.
+  const [debouncedSearch, setDebouncedSearch] = useState(searchText);
 
   // Debounce search input
   useEffect(() => {
+    if (searchText === debouncedSearch) return;
     if (debounceRef.current) clearTimeout(debounceRef.current);
     debounceRef.current = setTimeout(() => {
       setDebouncedSearch(searchText);
@@ -77,13 +100,27 @@ const Media: React.FC<MediaProps> = ({ evidenceId, partitionId }) => {
     return () => {
       if (debounceRef.current) clearTimeout(debounceRef.current);
     };
-  }, [searchText]);
+  }, [debouncedSearch, searchText, setPage]);
 
-  // A new evidence, partition, search family or authoritative time scope must
-  // restart server paging; the previous page may not exist in the new result.
+  // A new search family or authoritative time scope must restart server
+  // paging; the previous page may not exist in the new result. A remount
+  // keeps the remembered page.
+  const pagingScopeKey = JSON.stringify([typeFilter, tfStart, tfEnd, fileTimeField]);
+  const previousPagingScopeKey = useRef(pagingScopeKey);
   useEffect(() => {
+    if (previousPagingScopeKey.current === pagingScopeKey) return;
+    previousPagingScopeKey.current = pagingScopeKey;
     setPage(0);
-  }, [evidenceId, partitionId, typeFilter, tfStart, tfEnd, fileTimeField]);
+  }, [pagingScopeKey, setPage]);
+
+  const filtered =
+    searchText.trim() !== "" || !typeFilter.images || !typeFilter.videos || !typeFilter.audio;
+  const clearFilters = useCallback(() => {
+    setSearchText("");
+    setDebouncedSearch("");
+    setTypeFilter(ALL_MEDIA_TYPES);
+    setPage(0);
+  }, [setPage, setSearchText, setTypeFilter]);
 
   // Fetch stats (once per partition)
   useEffect(() => {
@@ -250,11 +287,14 @@ const Media: React.FC<MediaProps> = ({ evidenceId, partitionId }) => {
                 </Typography>
               )}
             </Typography>
-            {loading && (
-              <Typography variant="caption" sx={{ color: "primary.main" }}>
-                Loading…
-              </Typography>
-            )}
+            <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
+              {loading && (
+                <Typography variant="caption" sx={{ color: "primary.main" }}>
+                  Loading…
+                </Typography>
+              )}
+              <FilteredChip active={filtered} onClear={clearFilters} />
+            </Stack>
           </Stack>
 
           {/* Gallery grid */}

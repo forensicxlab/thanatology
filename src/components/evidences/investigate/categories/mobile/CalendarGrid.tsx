@@ -5,6 +5,7 @@ import {
   GridRowParams,
   useGridApiRef,
 } from "@mui/x-data-grid-pro";
+import { FilteredBar, usePersistentDataGrid } from "../common/persistentGrid";
 import { Alert, Box, Chip, CircularProgress, Tooltip, Typography } from "@mui/material";
 import { getIosCalendarEvents } from "../../../../../dbutils/sqlite";
 import { IosCalendarEventRow } from "../../../../../dbutils/types";
@@ -19,6 +20,13 @@ interface CalendarGridProps {
 
 export default function CalendarGrid({ evidenceId, partitionId }: CalendarGridProps) {
   const apiRef = useGridApiRef();
+  const grid = usePersistentDataGrid({
+    evidenceId,
+    partitionId,
+    viewId: "mobile.calendar",
+    defaultSort: [{ field: "start_ms", sort: "desc" }],
+    defaultPagination: { page: 0, pageSize: 50 },
+  });
   const { start, end } = useTimeFilter();
   const [rows, setRows] = React.useState<IosCalendarEventRow[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -83,6 +91,10 @@ export default function CalendarGrid({ evidenceId, partitionId }: CalendarGridPr
     ],
     [],
   );
+  const layoutColumns = React.useMemo(
+    () => grid.layout.applyLayout(columns),
+    [columns, grid.layout.applyLayout],
+  );
 
   if (error) return <Alert severity="error">Failed to load calendar events: {error}</Alert>;
   if (loading) {
@@ -117,20 +129,19 @@ export default function CalendarGrid({ evidenceId, partitionId }: CalendarGridPr
         noun="calendar events"
         timestampLabel="start/end interval"
       />
+      <FilteredBar active={grid.filtered} onClear={grid.clearFilters} />
       <DataGridPro
+        key={grid.layout.key}
         apiRef={apiRef}
+        {...grid.gridProps}
         rows={rows}
-        columns={columns}
+        columns={layoutColumns}
         getRowId={(r) => r.id}
         density="compact"
         showToolbar
         disableRowSelectionOnClick
         pagination
         pageSizeOptions={[25, 50, 100, 250]}
-        initialState={{
-          pagination: { paginationModel: { pageSize: 50, page: 0 } },
-          sorting: { sortModel: [{ field: "start_ms", sort: "desc" }] },
-        }}
         getDetailPanelContent={(params: GridRowParams<IosCalendarEventRow>) => (
           <IosJsonDetailPanel jsonRaw={params.row.json} />
         )}

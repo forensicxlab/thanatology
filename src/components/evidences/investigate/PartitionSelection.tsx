@@ -24,21 +24,29 @@ interface PartitionSelectionProps {
     partitionType: PartitionKind | null,
   ) => void;
   evidenceId: number;
+  /** Partition to reselect when it still exists (last one investigated). */
+  initialPartitionId?: number | null;
 }
 
 export const PartitionSelection: React.FC<PartitionSelectionProps> = ({
   evidenceId,
   onPartitionChange,
+  initialPartitionId,
 }) => {
+  const initialPartitionRef = React.useRef(initialPartitionId);
+  const onPartitionChangeRef = React.useRef(onPartitionChange);
+  onPartitionChangeRef.current = onPartitionChange;
   const [partitions, setPartitions] = useState<PartitionOption[]>([]);
   const [selectedKey, setSelectedKey] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
     const fetchPartitions = async () => {
       try {
         const { mbrRows, gptRows, logicalRows } =
           await getPartitions(evidenceId);
+        if (cancelled) return;
 
         const combined: PartitionOption[] = [
           ...mbrRows.map((row: MBRPartitionEntry) => ({
@@ -62,14 +70,27 @@ export const PartitionSelection: React.FC<PartitionSelectionProps> = ({
 
         setPartitions(combined);
         setError(null);
-        setSelectedKey("");
+        // Restore the last investigated partition once; a missing one leaves
+        // the picker empty.
+        const restored = combined.find((p) => p.id === initialPartitionRef.current);
+        if (restored) {
+          initialPartitionRef.current = null;
+          setSelectedKey(`${restored.type}:${restored.id}`);
+          onPartitionChangeRef.current?.(restored.id, restored.type);
+        } else {
+          setSelectedKey("");
+        }
       } catch (err) {
+        if (cancelled) return;
         console.error("Failed to fetch partitions:", err);
         setError("Failed to load partition data.");
       }
     };
 
     fetchPartitions();
+    return () => {
+      cancelled = true;
+    };
   }, [evidenceId]);
 
   const handlePartitionChange = (event: SelectChangeEvent) => {

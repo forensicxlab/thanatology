@@ -19,6 +19,7 @@ import {
   DialogContentText,
   TextField,
   DialogActions,
+  Alert,
 } from "@mui/material";
 import TerminalIcon from "@mui/icons-material/Terminal";
 import ComputerIcon from "@mui/icons-material/Computer";
@@ -40,6 +41,8 @@ import { useSnackbar } from "../../SnackbarProvider";
 import PartitionComponent from "./PartitionsComponent";
 import { savePreprocessingMetadata } from "../../../dbutils/sqlite";
 import Database from "@tauri-apps/plugin-sql";
+import ForensicGptInspection from "./ForensicGptInspection";
+import { hasUsablePartitions } from "./forensicGpt";
 
 /* ------------------------------------------------------------------ */
 
@@ -91,6 +94,8 @@ const DiskImage: React.FC<DiskImageProps> = ({ database, evidenceData }) => {
   >([]);
 
   const [currentError, setCurrentError] = useState<string | null>(null);
+  const [forensicMode, setForensicMode] = useState(false);
+  const [forensicSaved, setForensicSaved] = useState<{ count: number; warnings: string[] } | null>(null);
 
   const [finalInsertStatus, setFinalInsertStatus] = useState<
     "idle" | "loading" | "success" | "error"
@@ -158,21 +163,25 @@ const DiskImage: React.FC<DiskImageProps> = ({ database, evidenceData }) => {
    *  Step 2 – partition discovery
    * ------------------------------------------------------------- */
   useEffect(() => {
-    if (activeStep === 2 && !partitions) {
+    let cancelled = false;
+    if (activeStep === 2 && !partitions && !forensicMode) {
       (async () => {
         try {
           const discovered: Partitions = await invoke("discover_partitions", {
             path: evidenceData.path,
           });
-          setPartitions(discovered);
-          setCurrentError(null);
+          if (!cancelled) {
+            setPartitions(discovered);
+            setCurrentError(null);
+          }
         } catch (error) {
           console.error("Error during partition discovery:", error);
-          setCurrentError(`An error during partition discovery: ${error}`);
+          if (!cancelled) setCurrentError(`An error during partition discovery: ${error}`);
         }
       })();
     }
-  }, [activeStep, partitions, evidenceData.path]);
+    return () => { cancelled = true; };
+  }, [activeStep, partitions, evidenceData.path, forensicMode]);
 
   /* ---------------------------------------------------------------
    *  Step 3 – read selected partitions
@@ -554,6 +563,8 @@ const DiskImage: React.FC<DiskImageProps> = ({ database, evidenceData }) => {
         <Typography variant="h6" sx={{ mt: 1 }}>
           Preprocessing metadata saved successfully!
         </Typography>
+        {forensicSaved && <Typography variant="body2">Saved {forensicSaved.count} readable GPT partition(s) for processing.</Typography>}
+        {forensicSaved?.warnings.map(warning => <Alert key={warning} severity="warning">{warning}</Alert>)}
         <Box sx={{
           mt: 2
         }}>
@@ -605,8 +616,29 @@ const DiskImage: React.FC<DiskImageProps> = ({ database, evidenceData }) => {
   /* ---------------------------------------------------------------
    *  Main render (stepper)
    * ------------------------------------------------------------- */
+  if (forensicMode) {
+    return <ForensicGptInspection key={`${evidenceData.id}:${evidenceData.path}`}
+      evidenceId={evidenceData.id}
+      onBack={() => { setForensicMode(false); setCurrentError(null); }}
+      onSaved={(count, warnings) => {
+        setForensicSaved({ count, warnings }); setFinalInsertStatus("success"); setForensicMode(false);
+      }} />;
+  }
+
   return (
     <Box>
+      {activeStep === 2 && <Box sx={{ mb: 2 }}>
+        {(currentError || (partitions && !hasUsablePartitions(partitions))) && <Alert severity="warning" sx={{ mb: 1 }}>
+          Normal discovery found no usable partition layout or could not complete. Forensic GPT inspection can retain nonconforming entries and assess the backup GPT.
+        </Alert>}
+        <Button variant={currentError || (partitions && !hasUsablePartitions(partitions)) ? "contained" : "outlined"}
+          onClick={() => {
+            setSelectedMbrPartitions([]); setSelectedGptPartitions([]); setPartitionReadResults([]);
+            setPartitionsLocked(false); setCurrentError(null); setFvekPromptOpen(false);
+            setFvekInput(""); setPendingFvekPartitionIndex(null); setIsRetryingWithFvek(false);
+            setForensicMode(true);
+          }}>Inspect GPT in forensic mode</Button>
+      </Box>}
       <Stepper activeStep={activeStep} orientation="vertical">
         {steps.map((label, idx) => (
           <Step key={idx}>

@@ -36,6 +36,7 @@ const CHAT_PARSERS = [
   "mobile_android_sms",
   "macos_imessage",
   "macos_whatsapp",
+  "desktop_signal",
 ] as const;
 
 const BROWSER_PARSERS = [
@@ -212,6 +213,7 @@ const Applications: React.FC<ApplicationsProps> = ({
     <CategoryTagWorkspace<ApplicationTagDescriptor>
       evidenceId={evidenceId}
       partitionId={partitionId}
+      viewKey="applications"
       workspaceLabel="Application artifacts"
       loadItems={loadApplicationGroups}
       viewsForItem={viewsForItem}

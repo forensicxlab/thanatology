@@ -5,6 +5,7 @@ import {
   GridRowParams,
   useGridApiRef,
 } from "@mui/x-data-grid-pro";
+import { FilteredBar, usePersistentDataGrid } from "../common/persistentGrid";
 import { Alert, Box, Chip, CircularProgress, Typography } from "@mui/material";
 import { getIosTccGrants } from "../../../../../dbutils/sqlite";
 import { IosTccGrantRow } from "../../../../../dbutils/types";
@@ -32,6 +33,13 @@ function decisionChip(decision: string | null) {
 
 export default function TccGrid({ evidenceId, partitionId }: TccGridProps) {
   const apiRef = useGridApiRef();
+  const grid = usePersistentDataGrid({
+    evidenceId,
+    partitionId,
+    viewId: "mobile.tcc",
+    defaultSort: [{ field: "last_modified_ms", sort: "desc" }],
+    defaultPagination: { page: 0, pageSize: 50 },
+  });
   const { start, end } = useTimeFilter();
   const [rows, setRows] = React.useState<IosTccGrantRow[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -82,6 +90,10 @@ export default function TccGrid({ evidenceId, partitionId }: TccGridProps) {
     ],
     [],
   );
+  const layoutColumns = React.useMemo(
+    () => grid.layout.applyLayout(columns),
+    [columns, grid.layout.applyLayout],
+  );
 
   if (error) return <Alert severity="error">Failed to load privacy grants: {error}</Alert>;
   if (loading) {
@@ -114,20 +126,19 @@ export default function TccGrid({ evidenceId, partitionId }: TccGridProps) {
         noun="permission decisions"
         timestampLabel="decision time"
       />
+      <FilteredBar active={grid.filtered} onClear={grid.clearFilters} />
       <DataGridPro
+        key={grid.layout.key}
         apiRef={apiRef}
+        {...grid.gridProps}
         rows={rows}
-        columns={columns}
+        columns={layoutColumns}
         getRowId={(r) => r.id}
         density="compact"
         showToolbar
         disableRowSelectionOnClick
         pagination
         pageSizeOptions={[25, 50, 100, 250]}
-        initialState={{
-          pagination: { paginationModel: { pageSize: 50, page: 0 } },
-          sorting: { sortModel: [{ field: "last_modified_ms", sort: "desc" }] },
-        }}
         getDetailPanelContent={(params: GridRowParams<IosTccGrantRow>) => (
           <IosJsonDetailPanel jsonRaw={params.row.json} />
         )}

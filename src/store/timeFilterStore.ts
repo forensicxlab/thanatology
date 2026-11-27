@@ -149,6 +149,36 @@ export const useTimeFilterStore = create<TimeFilterState>((set, get) => ({
 }));
 
 /**
+ * Forget remembered time windows for one evidence, or for every evidence.
+ * The in-memory store is reset when it points at a forgotten scope, so the
+ * next `initForScope` starts from an unfiltered window.
+ */
+export function forgetTimeFilters(evidenceId?: number): void {
+  const prefix =
+    evidenceId == null ? STORAGE_PREFIX : `${STORAGE_PREFIX}${evidenceId}:`;
+  try {
+    const keys: string[] = [];
+    for (let index = 0; index < localStorage.length; index += 1) {
+      const key = localStorage.key(index);
+      if (key?.startsWith(prefix)) keys.push(key);
+    }
+    keys.forEach((key) => localStorage.removeItem(key));
+  } catch {
+    /* storage unavailable — nothing persisted to forget */
+  }
+  const state = useTimeFilterStore.getState();
+  if (evidenceId == null || state.evidenceId === evidenceId) {
+    useTimeFilterStore.setState({
+      evidenceId: null,
+      partitionId: null,
+      start: null,
+      end: null,
+      fileTimeField: "any",
+    });
+  }
+}
+
+/**
  * Convenience read hook for views: the active window plus a flag so a view can
  * cheaply skip filtering (and skip advertising itself as filtered) when off.
  */

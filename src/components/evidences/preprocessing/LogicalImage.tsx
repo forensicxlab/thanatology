@@ -152,7 +152,7 @@ const LogicalImage: React.FC<LogicalImageProps> = ({
     setFinalInsertStatus("loading");
 
     try {
-      const logicalSize: number = await invoke("file_size", {
+      const logicalSize: number = await invoke("disk_image_size", {
         path: evidenceData.path,
       });
 

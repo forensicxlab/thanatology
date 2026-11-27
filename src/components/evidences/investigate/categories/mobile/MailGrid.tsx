@@ -5,6 +5,7 @@ import {
   GridRowParams,
   useGridApiRef,
 } from "@mui/x-data-grid-pro";
+import { FilteredBar, usePersistentDataGrid } from "../common/persistentGrid";
 import { Alert, Box, Chip, CircularProgress, Stack, Tooltip, Typography } from "@mui/material";
 import { getIosMailMessages } from "../../../../../dbutils/sqlite";
 import { IosMailMessageRow } from "../../../../../dbutils/types";
@@ -30,6 +31,13 @@ function shortMailbox(url: string | null): string {
 
 export default function MailGrid({ evidenceId, partitionId }: MailGridProps) {
   const apiRef = useGridApiRef();
+  const grid = usePersistentDataGrid({
+    evidenceId,
+    partitionId,
+    viewId: "mobile.mail",
+    defaultSort: [{ field: "date_received_ms", sort: "desc" }],
+    defaultPagination: { page: 0, pageSize: 50 },
+  });
   const { start, end } = useTimeFilter();
   const [rows, setRows] = React.useState<IosMailMessageRow[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -95,6 +103,10 @@ export default function MailGrid({ evidenceId, partitionId }: MailGridProps) {
     ],
     [],
   );
+  const layoutColumns = React.useMemo(
+    () => grid.layout.applyLayout(columns),
+    [columns, grid.layout.applyLayout],
+  );
 
   if (error) return <Alert severity="error">Failed to load mail: {error}</Alert>;
   if (loading) {
@@ -127,20 +139,19 @@ export default function MailGrid({ evidenceId, partitionId }: MailGridProps) {
         noun="mail messages"
         timestampLabel="sent or received time"
       />
+      <FilteredBar active={grid.filtered} onClear={grid.clearFilters} />
       <DataGridPro
+        key={grid.layout.key}
         apiRef={apiRef}
+        {...grid.gridProps}
         rows={rows}
-        columns={columns}
+        columns={layoutColumns}
         getRowId={(r) => r.id}
         density="compact"
         showToolbar
         disableRowSelectionOnClick
         pagination
         pageSizeOptions={[25, 50, 100, 250]}
-        initialState={{
-          pagination: { paginationModel: { pageSize: 50, page: 0 } },
-          sorting: { sortModel: [{ field: "date_received_ms", sort: "desc" }] },
-        }}
         getDetailPanelContent={(params: GridRowParams<IosMailMessageRow>) => (
           <IosJsonDetailPanel jsonRaw={params.row.json} />
         )}

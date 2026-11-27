@@ -5,6 +5,7 @@ import {
   GridRowParams,
   useGridApiRef,
 } from "@mui/x-data-grid-pro";
+import { FilteredBar, usePersistentDataGrid } from "../common/persistentGrid";
 import {
   Alert,
   Box,
@@ -42,6 +43,13 @@ function shortBundle(bundle: string): string {
 
 export default function ActivityView({ evidenceId, partitionId }: ActivityViewProps) {
   const apiRef = useGridApiRef();
+  const grid = usePersistentDataGrid({
+    evidenceId,
+    partitionId,
+    viewId: "mobile.activity",
+    defaultSort: [{ field: "start_ms", sort: "desc" }],
+    defaultPagination: { page: 0, pageSize: 50 },
+  });
   const { start, end } = useTimeFilter();
   const [rows, setRows] = React.useState<IosActivityEventRow[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -143,6 +151,10 @@ export default function ActivityView({ evidenceId, partitionId }: ActivityViewPr
       },
     ],
     [],
+  );
+  const layoutColumns = React.useMemo(
+    () => grid.layout.applyLayout(columns),
+    [columns, grid.layout.applyLayout],
   );
 
   if (error) return <Alert severity="error">Failed to load activity: {error}</Alert>;
@@ -292,20 +304,19 @@ export default function ActivityView({ evidenceId, partitionId }: ActivityViewPr
       )}
 
       <Box sx={{ display: "flex", flexDirection: "column", flexGrow: 1, minHeight: 300 }}>
+        <FilteredBar active={grid.filtered} onClear={grid.clearFilters} />
         <DataGridPro
+          key={grid.layout.key}
           apiRef={apiRef}
+          {...grid.gridProps}
           rows={rows}
-          columns={columns}
+          columns={layoutColumns}
           getRowId={(r) => r.id}
           density="compact"
           showToolbar
           disableRowSelectionOnClick
           pagination
           pageSizeOptions={[25, 50, 100, 250]}
-          initialState={{
-            pagination: { paginationModel: { pageSize: 50, page: 0 } },
-            sorting: { sortModel: [{ field: "start_ms", sort: "desc" }] },
-          }}
           getDetailPanelContent={(params: GridRowParams<IosActivityEventRow>) => (
             <IosJsonDetailPanel jsonRaw={params.row.json} />
           )}

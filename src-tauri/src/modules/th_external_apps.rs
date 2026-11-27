@@ -86,6 +86,8 @@ pub async fn open_external_application(
     app: AppHandle,
     request: ExternalApplicationLaunch,
 ) -> Result<(), String> {
+    let _update_work =
+        crate::modules::th_updater::begin_work(&app, "Opening an external workspace")?;
     if request.id <= 0 {
         return Err("The external application identifier is invalid.".to_string());
     }

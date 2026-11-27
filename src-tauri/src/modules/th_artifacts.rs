@@ -14,6 +14,9 @@ use std::sync::Arc;
 use tauri::AppHandle;
 use tokio::sync::mpsc;
 
+pub mod assets;
+pub mod recovery;
+
 #[derive(Serialize)]
 struct ProgressPayload {
     current: u64,
@@ -44,12 +47,14 @@ pub async fn identify_artefacts(
     partition_id: i64,
     app: &AppHandle,
     pool: &SqlitePool,
-) {
+    cancel_token: Option<Arc<AtomicBool>>,
+) -> Result<(), String> {
     let (tx, mut rx) = mpsc::channel::<exhume_indexer::IndexerEvent>(100);
     let app_clone = app.clone();
 
-    tokio::spawn(async move {
+    let monitor = tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
+            #[allow(unreachable_patterns)]
             match event.event_type {
                 exhume_indexer::IndexerEventType::Info => {
                     info!(
@@ -129,15 +134,42 @@ pub async fn identify_artefacts(
                         &app_clone,
                     )
                 }
+
+                _ => crate::modules::utils::th_progress::emit_progress_event(
+                    &event.evidence_id,
+                    crate::modules::utils::th_progress::ProgressMessageLevel::Module,
+                    crate::modules::utils::th_progress::ProgressMessageType::Info,
+                    format!("[WARNING] {}", event.message),
+                    &app_clone,
+                ),
             };
         }
     });
 
-    exhume_indexer::artifacts::identify_artefacts(evidence_id, partition_id, pool, Some(tx), None)
-        .await;
+    let result = crate::modules::th_index::run_analysis_phase(
+        pool,
+        evidence_id,
+        partition_id,
+        exhume_indexer::report::IndexPhase::ArtifactIdentification,
+        tx,
+        cancel_token,
+        |sender| async {
+            exhume_indexer::artifacts::identify_artefacts(
+                evidence_id,
+                partition_id,
+                pool,
+                Some(sender),
+                None,
+            )
+            .await;
+        },
+    )
+    .await;
+    let _ = monitor.await;
+    result
 }
 
-pub async fn extract_artefacts<F: Filesystem>(
+pub async fn extract_artefacts<F: Filesystem + Send>(
     evidence_id: i64,
     partition_id: i64,
     app: &AppHandle,
@@ -145,14 +177,16 @@ pub async fn extract_artefacts<F: Filesystem>(
     fs: &mut F,
     registry: &ParserRegistry,
     cancel_token: Option<Arc<AtomicBool>>,
-) where
-    F::FileType: FileCommon,
+) -> Result<(), String>
+where
+    F::FileType: FileCommon + Send,
 {
     let (tx, mut rx) = mpsc::channel::<exhume_indexer::IndexerEvent>(100);
     let app_clone = app.clone();
 
-    tokio::spawn(async move {
+    let monitor = tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
+            #[allow(unreachable_patterns)]
             match event.event_type {
                 exhume_indexer::IndexerEventType::Info
                 | exhume_indexer::IndexerEventType::Warning => {
@@ -274,20 +308,69 @@ pub async fn extract_artefacts<F: Filesystem>(
                         &app_clone,
                     )
                 }
+
+                _ => crate::modules::utils::th_progress::emit_progress_event(
+                    &event.evidence_id,
+                    crate::modules::utils::th_progress::ProgressMessageLevel::Module,
+                    crate::modules::utils::th_progress::ProgressMessageType::Info,
+                    format!("[WARNING] {}", event.message),
+                    &app_clone,
+                ),
             };
         }
     });
 
-    exhume_indexer::artifacts::extract_artefacts(
+    let operation_cancel = cancel_token.clone();
+    let mut extraction_result = Ok(());
+    let extraction_slot = &mut extraction_result;
+    let result = crate::modules::th_index::run_analysis_phase(
+        pool,
         evidence_id,
         partition_id,
-        pool,
-        fs,
-        registry,
-        Some(tx),
+        exhume_indexer::report::IndexPhase::ArtifactExtraction,
+        tx,
         cancel_token,
+        |sender| async move {
+            let parsed = exhume_indexer::artifacts::extract_artefacts(
+                evidence_id,
+                partition_id,
+                pool,
+                fs,
+                registry,
+                Some(sender.clone()),
+                operation_cancel.clone(),
+            )
+            .await;
+            let cancelled = operation_cancel
+                .as_ref()
+                .is_some_and(|token| token.load(std::sync::atomic::Ordering::Relaxed));
+            if let Err(error) = &parsed {
+                if !cancelled {
+                    let _ = sender
+                        .send(exhume_indexer::IndexerEvent {
+                            evidence_id,
+                            event_type: exhume_indexer::IndexerEventType::Issue {
+                                phase: exhume_indexer::report::IndexPhase::ArtifactExtraction,
+                                code: exhume_indexer::report::IndexIssueCode::PhaseFailure,
+                                path: None,
+                                record_id: None,
+                                fatal: true,
+                            },
+                            message: format!("Artefact extraction failed: {error}"),
+                        })
+                        .await;
+                }
+            }
+            *extraction_slot = if cancelled {
+                Ok(())
+            } else {
+                parsed.map(|_| ()).map_err(|error| error.to_string())
+            };
+        },
     )
     .await;
+    let _ = monitor.await;
+    result.and(extraction_result)
 }
 
 #[tauri::command]

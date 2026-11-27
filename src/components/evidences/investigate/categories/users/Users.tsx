@@ -156,6 +156,7 @@ const Users: React.FC<UsersProps> = ({ evidenceId, partitionId }) => {
     <CategoryTagWorkspace<ArtifactTagDescriptor>
       evidenceId={evidenceId}
       partitionId={partitionId}
+      viewKey="users"
       workspaceLabel="User artifacts"
       loadItems={loadUserGroups}
       viewsForItem={viewsForItem}

@@ -19,6 +19,8 @@ export interface AgentSessionSnapshot {
   status: AgentSessionStatus;
   active_turn_id: string | null;
   messages: AgentSessionMessage[];
+  investigation: InvestigationSnapshot;
+  case_template: CaseBrief | null;
 }
 
 export interface AgentWorkspaceSnapshot {
@@ -131,4 +133,94 @@ export interface SpecialistSummary {
   stage: string;
   completed: number;
   failed: number;
+}
+
+export type StepState = "pending_approval" | "approved" | "running" | "checkpoint" | "rejected" | "interrupted";
+export type ReviewStatus = "provisional" | "accepted" | "rejected" | "needs_corroboration";
+export interface EvidenceSource {
+  id: number;
+  path: string;
+  role: string;
+  sha256: string | null;
+  size_bytes: number | null;
+  modified_unix_secs: number | null;
+}
+export interface ProcessingDestination { provider: string; endpoint: string; model: string; authentication_mode: string; account_id: string | null }
+export interface CaseBrief {
+  objective: string;
+  evidence: EvidenceSource[];
+  facts: string[];
+  allegations: string[];
+  constraints: string[];
+  processing_policy: { allowed_destinations: ProcessingDestination[]; allow_external_tools: boolean };
+}
+export interface StepLimits {
+  max_tool_calls: number;
+  max_retries_per_tool: number;
+  max_duration_secs: number;
+  max_output_bytes: number;
+}
+export interface CapabilityGap {
+  component: string;
+  missing_behavior: string;
+  proposed_external_tool: string | null;
+  synthetic_example: string;
+  acceptance_criteria: string[];
+}
+export interface StepProposal {
+  id: string;
+  question: string;
+  rationale: string;
+  evidence_ids: number[];
+  permitted_tools: string[];
+  limits: StepLimits;
+  stop_conditions: string[];
+  recommended: boolean;
+  estimated_effort: string;
+  limitations: string[];
+  tool_dependencies: Record<string, string[]>;
+  source_selectors: Record<string, Record<string, unknown[]>>;
+  capability_gap: CapabilityGap | null;
+}
+export interface StepCheckpoint {
+  observations: string[];
+  interpretation: string[];
+  contradictions: string[];
+  limitations: string[];
+  proposed_next_step: string;
+}
+export interface InvestigationStep {
+  proposal: StepProposal;
+  state: StepState;
+  turn_id: string | null;
+  started_unix_secs: number | null;
+  checkpoint: StepCheckpoint | null;
+}
+export interface InvestigationFinding {
+  id: string;
+  step_id: string;
+  kind: "observation" | "interpretation" | "contradiction" | "negative_result" | "limitation";
+  title: string;
+  observation: string;
+  interpretation: string | null;
+  sources: { evidence_id: number; location: string; excerpt: string; sha256: string | null }[];
+  execution_ids: string[];
+  contradictions: string[];
+  limitations: string[];
+  reproduction_steps: string[];
+  review: ReviewStatus;
+}
+export interface InvestigationSnapshot {
+  session_id: string;
+  brief: CaseBrief | null;
+  brief_confirmed: boolean;
+  steps: InvestigationStep[];
+  findings: InvestigationFinding[];
+  decisions: { target_id: string; decision: string; actor: string; rationale: string; recorded_unix_secs: number }[];
+  executions: { id: string; step_id: string; tool_name: string; parameters: unknown; outcome: { status: "success" | "partial" | "failed" | "unknown"; coverage: { examined: string[]; limitations: string[]; complete: boolean; truncated: boolean } } | null }[];
+  providers: { turn_id: string; provider: string; endpoint: string; model: string; authentication_mode: string; actual_model: string | null; account: string | null; usage_source: string | null; recorded_unix_secs: number }[];
+  revision: number;
+  exported_revision: number;
+  report_path: string;
+  execution_log_path: string;
 }

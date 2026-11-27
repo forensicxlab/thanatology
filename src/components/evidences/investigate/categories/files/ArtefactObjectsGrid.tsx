@@ -12,6 +12,7 @@ declare module "@mui/x-data-grid-pro" {
 
 import {
   DataGridPro,
+  GridActionsCellItem,
   GridColDef,
   GridColumnGroupingModel,
   GridPaginationModel,
@@ -39,12 +40,23 @@ import {
 import ClearIcon from "@mui/icons-material/Clear";
 import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import SearchIcon from "@mui/icons-material/Search";
+import LocalOfferOutlinedIcon from "@mui/icons-material/LocalOfferOutlined";
 
 import { fetchParsedArtefactObjectsPage } from "../../../../../dbutils/sqlite";
+import {
+  type AnnotatableArtifact,
+  artifactAnnotationTarget,
+  artifactLocator,
+  getAnnotationBadges,
+} from "../../../../../dbutils/annotations";
 import type {
+  AnnotationBadge,
+  AnnotationTarget,
   ParsedArtefactObjectRow,
   ParsedArtefactObjectSortField,
 } from "../../../../../dbutils/types";
+import AnnotationDialog from "../../../annotations/AnnotationDialog";
+import TagChips from "../../../annotations/TagChips";
 
 type DisplayRow = ParsedArtefactObjectRow & {
   jsonParsed: unknown | null;
@@ -58,6 +70,18 @@ function safeJsonParse(raw: string | null): unknown | null {
   } catch {
     return null;
   }
+}
+
+function annotatable(row: ParsedArtefactObjectRow): AnnotatableArtifact {
+  return {
+    id: row.id,
+    parser: row.parser ?? "",
+    kind: row.kind ?? "",
+    json: row.json ?? "",
+    text: row.text,
+    file_id: row.file_id,
+    source_path: row.source_path,
+  };
 }
 
 function getSource(parsed: unknown): unknown | null {
@@ -332,6 +356,52 @@ export default function ArtefactObjectsGrid({
   const [sortModel, setSortModel] = React.useState<GridSortModel>([
     { field: "id", sort: "asc" },
   ]);
+  const [badges, setBadges] = React.useState<Map<number, AnnotationBadge>>(new Map());
+  const [annotationTarget, setAnnotationTarget] = React.useState<AnnotationTarget | null>(null);
+  const badgeSequence = React.useRef(0);
+
+  // Badges are keyed by row id here, by content locator in the main database.
+  const refreshBadges = React.useCallback(
+    async (pageRows: DisplayRow[]) => {
+      const sequence = ++badgeSequence.current;
+      try {
+        const locators = await Promise.all(
+          pageRows.map((row) => {
+            const object = annotatable(row);
+            return artifactLocator(object.parser, object.kind, object.json);
+          }),
+        );
+        const byLocator = await getAnnotationBadges(
+          evidenceId,
+          partitionId,
+          "artifact",
+          locators,
+        );
+        if (badgeSequence.current !== sequence) return;
+        const next = new Map<number, AnnotationBadge>();
+        pageRows.forEach((row, index) => {
+          const badge = byLocator.get(locators[index]);
+          if (badge) next.set(row.id, badge);
+        });
+        setBadges(next);
+      } catch (cause) {
+        // Annotation badges are informative only; the grid stays usable.
+        console.warn("Failed to load parsed-object tags", cause);
+      }
+    },
+    [evidenceId, partitionId],
+  );
+
+  const openAnnotations = React.useCallback(
+    (row: DisplayRow) => {
+      void artifactAnnotationTarget(evidenceId, partitionId, annotatable(row))
+        .then(setAnnotationTarget)
+        .catch((cause: unknown) =>
+          setError(cause instanceof Error ? cause.message : String(cause)),
+        );
+    },
+    [evidenceId, partitionId],
+  );
 
   const persistKey = React.useMemo(() => {
     const prefix = persistKeyPrefix ?? "thanatology:grid:artefacts";
@@ -384,16 +454,16 @@ export default function ArtefactObjectsGrid({
     })
       .then((page) => {
         if (requestSequence.current !== requestId) return;
-        setRows(
-          page.rows.map((row) => {
-            const parsed = safeJsonParse(row.json);
-            return {
-              ...row,
-              jsonParsed: parsed,
-              sourceParsed: getSource(parsed),
-            };
-          }),
-        );
+        const displayRows = page.rows.map((row) => {
+          const parsed = safeJsonParse(row.json);
+          return {
+            ...row,
+            jsonParsed: parsed,
+            sourceParsed: getSource(parsed),
+          };
+        });
+        setRows(displayRows);
+        void refreshBadges(displayRows);
         setRowCount(page.rowCount);
         rowCountCache.current = { scope: countScope, count: page.rowCount };
       })
@@ -412,6 +482,7 @@ export default function ArtefactObjectsGrid({
     paginationModel.page,
     paginationModel.pageSize,
     partitionId,
+    refreshBadges,
     search,
     sortModel,
   ]);
@@ -493,8 +564,38 @@ export default function ArtefactObjectsGrid({
           </Typography>
         ),
       },
+      {
+        field: "tags",
+        headerName: "Tags",
+        width: 190,
+        sortable: false,
+        renderCell: (params: GridRenderCellParams<DisplayRow>) => {
+          const badge = badges.get(params.row.id);
+          return badge ? (
+            <TagChips tags={badge.tags} commentCount={badge.commentCount} max={2} />
+          ) : null;
+        },
+      },
+      {
+        field: "annotate",
+        type: "actions",
+        headerName: "",
+        width: 52,
+        getActions: ({ row }) => [
+          <GridActionsCellItem
+            key="annotate"
+            icon={
+              <Tooltip title="Tags & comments">
+                <LocalOfferOutlinedIcon fontSize="small" />
+              </Tooltip>
+            }
+            label="Tags & comments"
+            onClick={() => openAnnotations(row)}
+          />,
+        ],
+      },
     ],
-    [],
+    [badges, openAnnotations],
   );
 
   const columnGroupingModel = React.useMemo<GridColumnGroupingModel>(
@@ -641,7 +742,7 @@ export default function ArtefactObjectsGrid({
               source_schema: false,
             },
           },
-          pinnedColumns: { left: ["id", "parser", "kind"], right: [] },
+          pinnedColumns: { left: ["id", "parser", "kind"], right: ["annotate"] },
         }}
         getDetailPanelContent={(params) => (
           <JsonDetailPanel row={params.row as DisplayRow} />
@@ -658,6 +759,11 @@ export default function ArtefactObjectsGrid({
             borderColor: "divider",
           },
         }}
+      />
+      <AnnotationDialog
+        target={annotationTarget}
+        onClose={() => setAnnotationTarget(null)}
+        onChanged={() => void refreshBadges(rows)}
       />
     </Paper>
   );

@@ -25,49 +25,60 @@ pub async fn run_specialists(
     pool: SqlitePool,
     app: &AppHandle,
     config: AiConfig,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
-    if !config.enable_text_specialist
-        && !config.enable_image_specialist
-        && !config.enable_audio_specialist
-    {
-        info!("AI Specialists: All specialist agents are disabled in settings.");
+    let operation = async {
+        if !config.enable_text_specialist
+            && !config.enable_image_specialist
+            && !config.enable_audio_specialist
+        {
+            info!("AI Specialists: All specialist agents are disabled in settings.");
+            emit_progress_event(
+                &evidence_id,
+                ProgressMessageLevel::Main,
+                ProgressMessageType::Success,
+                "AI Specialists skipped (disabled in settings).",
+                app,
+            );
+            return;
+        }
+
+        emit_progress_event(
+            &evidence_id,
+            ProgressMessageLevel::Main,
+            ProgressMessageType::Info,
+            "Running AI Specialist Agents...".to_string(),
+            app,
+        );
+
+        if config.enable_text_specialist {
+            run_text_specialist(evidence_id, partition_id, pool.clone(), app, &config).await;
+        }
+
+        if config.enable_image_specialist {
+            run_image_specialist(evidence_id, partition_id, pool.clone(), app, &config).await;
+        }
+
+        if config.enable_audio_specialist {
+            run_audio_specialist(evidence_id, partition_id, pool.clone(), app, &config).await;
+        }
+
         emit_progress_event(
             &evidence_id,
             ProgressMessageLevel::Main,
             ProgressMessageType::Success,
-            "AI Specialists skipped (disabled in settings).",
+            "AI Specialists completed.".to_string(),
             app,
         );
-        return;
+    };
+    tokio::select! {
+        _ = operation => {},
+        _ = async {
+            while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        } => {}
     }
-
-    emit_progress_event(
-        &evidence_id,
-        ProgressMessageLevel::Main,
-        ProgressMessageType::Info,
-        "Running AI Specialist Agents...".to_string(),
-        app,
-    );
-
-    if config.enable_text_specialist {
-        run_text_specialist(evidence_id, partition_id, pool.clone(), app, &config).await;
-    }
-
-    if config.enable_image_specialist {
-        run_image_specialist(evidence_id, partition_id, pool.clone(), app, &config).await;
-    }
-
-    if config.enable_audio_specialist {
-        run_audio_specialist(evidence_id, partition_id, pool.clone(), app, &config).await;
-    }
-
-    emit_progress_event(
-        &evidence_id,
-        ProgressMessageLevel::Main,
-        ProgressMessageType::Success,
-        "AI Specialists completed.".to_string(),
-        app,
-    );
 }
 
 /// Ensures an entry exists in the `artifacts` table for the AI specialist results to link to.
@@ -376,7 +387,7 @@ async fn run_audio_specialist(
     evidence_id: i64,
     partition_id: i64,
     pool: SqlitePool,
-    _app: &AppHandle,
+    app: &AppHandle,
     config: &AiConfig,
 ) {
     info!(
@@ -446,9 +457,8 @@ async fn run_audio_specialist(
                     let full_path = std::path::Path::new(&ev_path).join(path.trim_start_matches('/'));
                     content = std::fs::read(&full_path).unwrap_or_default();
                 } else {
-                    use exhume_body::Body;
                     use exhume_filesystem::detected_fs::detect_filesystem;
-                    let mut body = match Body::try_new(ev_path.clone(), "auto") {
+                    let mut body = match crate::modules::th_image_credentials::open_image(app, &ev_path) {
                         Ok(body) => body,
                         Err(error) => {
                             warn!(

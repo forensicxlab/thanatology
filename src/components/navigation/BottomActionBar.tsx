@@ -19,6 +19,7 @@ import SmartToyIcon from "@mui/icons-material/SmartToy";
 import { invoke } from "@tauri-apps/api/core";
 
 import Terminal from "../Terminal";
+import DecryptionMenu from "../evidences/DecryptionMenu";
 import { useEvidenceStore } from "../../store/evidenceStore";
 
 interface TermDescriptor {
@@ -147,6 +148,7 @@ export default function BottomActionBar() {
           variant="dense"
           sx={{ minHeight: 28, justifyContent: "flex-end", px: 1, gap: 1 }}
         >
+          <DecryptionMenu />
           <Tooltip
             title={
               activeEvidenceId

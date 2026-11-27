@@ -2,6 +2,8 @@ import * as React from "react";
 import {
   DataGridPro,
   GridColDef,
+  GridFilterModel,
+  GridSortModel,
   GridPaginationModel,
   GridRenderCellParams,
 } from "@mui/x-data-grid-pro";
@@ -23,17 +25,31 @@ import {
 } from "@mui/material";
 import AttachFileIcon from "@mui/icons-material/AttachFile";
 import ChatBubbleOutlineIcon from "@mui/icons-material/ChatBubbleOutlineOutlined";
-import ContentCopyIcon from "@mui/icons-material/ContentCopy";
+import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
 import RefreshIcon from "@mui/icons-material/Refresh";
 import SearchIcon from "@mui/icons-material/Search";
 import TableRowsIcon from "@mui/icons-material/TableRows";
 
-import UnixToISO8601UTC from "../../../common/UnixToUTC";
 import type {
   DiscussionConversationRow,
   DiscussionMessageRow,
 } from "../../../../../dbutils/types";
 import BubbleThread from "./discussions/BubbleThread";
+import MessageInspector from "./discussions/MessageInspector";
+import MessageStatus from "./discussions/MessageStatus";
+import { presentDiscussionMessage, recordedTimestamp, type DiscussionMessageView } from "../../../../../dbutils/discussionModel";
+import { DISCUSSION_PAGE_SIZES } from "../../../../../dbutils/discussionQuery";
+import {
+  type ViewScope,
+} from "../../../../../store/viewStateStore";
+import {
+  EMPTY_FILTER_MODEL,
+  FilteredChip,
+  isFilterModelActive,
+  usePersistentColumns,
+} from "../common/persistentGrid";
+
+export type DiscussionViewMode = "bubbles" | "table";
 
 interface DiscussionBrowserProps {
   conversations: DiscussionConversationRow[];
@@ -44,68 +60,23 @@ interface DiscussionBrowserProps {
   messagesLoading?: boolean;
   paginationModel: GridPaginationModel;
   searchValue: string;
+  filterModel: GridFilterModel;
+  sortModel: GridSortModel;
+  onFilterModelChange: (model: GridFilterModel) => void;
+  onSortModelChange: (model: GridSortModel) => void;
   onSearchChange: (value: string) => void;
   onPaginationModelChange: (model: GridPaginationModel) => void;
   onSelectConversation: (conversationId: string) => void;
   onRefresh: () => void;
+  /** Controlled view mode; uncontrolled (bubbles first) when omitted. */
+  viewMode?: DiscussionViewMode;
+  onViewModeChange?: (mode: DiscussionViewMode) => void;
+  /** Remembers the messages table's filters, sort and column layout. */
+  persistence?: { scope: ViewScope; layoutId: string };
 }
 
 function displayTimestamp(value: number | null | undefined) {
-  return value ? <UnixToISO8601UTC timestamp={value} /> : <span>-</span>;
-}
-
-function prettyJson(raw: string | null | undefined) {
-  if (!raw) return "";
-  try {
-    return JSON.stringify(JSON.parse(raw), null, 2);
-  } catch {
-    return raw;
-  }
-}
-
-function MessageDetailPanel({ row }: { row: DiscussionMessageRow }) {
-  const pretty = prettyJson(row.json_raw);
-
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(pretty);
-    } catch {
-      // ignore clipboard failures
-    }
-  };
-
-  return (
-    <Box sx={{ p: 2 }}>
-      <Stack
-        direction="row"
-        sx={{ alignItems: "center", justifyContent: "space-between" }}
-      >
-        <Typography variant="subtitle2">Message JSON</Typography>
-        <Tooltip title="Copy JSON">
-          <IconButton size="small" onClick={copy}>
-            <ContentCopyIcon fontSize="small" />
-          </IconButton>
-        </Tooltip>
-      </Stack>
-      <Divider sx={{ my: 1 }} />
-      <Box
-        component="pre"
-        sx={{
-          m: 0,
-          p: 1,
-          maxHeight: 360,
-          overflow: "auto",
-          bgcolor: "background.default",
-          border: 1,
-          borderColor: "divider",
-          fontSize: 12,
-          whiteSpace: "pre-wrap",
-        }}
-      >
-        {pretty || "(empty)"}
-      </Box>
-    </Box>
-  );
+  return <span>{value == null ? "-" : recordedTimestamp({ unix_ms: value }) ?? "Unrecognized timestamp"}</span>;
 }
 
 export default function DiscussionBrowser({
@@ -117,26 +88,38 @@ export default function DiscussionBrowser({
   messagesLoading = false,
   paginationModel,
   searchValue,
+  filterModel: tableFilterModel,
+  sortModel: tableSortModel,
+  onFilterModelChange,
+  onSortModelChange,
   onSearchChange,
   onPaginationModelChange,
   onSelectConversation,
   onRefresh,
+  viewMode: controlledViewMode,
+  onViewModeChange,
+  persistence,
 }: DiscussionBrowserProps) {
-  const [viewMode, setViewMode] = React.useState<"bubbles" | "table">(
-    "bubbles",
-  );
+  const [localViewMode, setLocalViewMode] = React.useState<DiscussionViewMode>("bubbles");
+  const viewMode = controlledViewMode ?? localViewMode;
+  const setViewMode = onViewModeChange ?? setLocalViewMode;
+  const layout = usePersistentColumns(persistence?.layoutId ?? "discussions.messages");
+  const messageViews = React.useMemo(() => messages.map(presentDiscussionMessage), [messages]);
+  const filtered = searchValue.trim() !== "" || isFilterModelActive(tableFilterModel);
   const [selectedMessageId, setSelectedMessageId] = React.useState<
     number | null
   >(null);
 
-  const columns = React.useMemo<GridColDef<DiscussionMessageRow>[]>(
+  const baseColumns = React.useMemo<GridColDef<DiscussionMessageView>[]>(
     () => [
       {
         field: "timestamp_ms",
         headerName: "Timestamp (UTC)",
         minWidth: 210,
-        renderCell: (params: GridRenderCellParams<DiscussionMessageRow>) =>
-          displayTimestamp(params.value as number | null),
+        type: "dateTime",
+        valueGetter: (_value, row) => row.timestamp_ms == null ? null : new Date(row.timestamp_ms),
+        renderCell: (params: GridRenderCellParams<DiscussionMessageView>) =>
+          displayTimestamp(params.row.timestamp_ms),
       },
       {
         field: "direction",
@@ -177,6 +160,12 @@ export default function DiscussionBrowser({
         ),
       },
       {
+        field: "receipt_status", headerName: "Receipt / local state", minWidth: 200,
+        type: "singleSelect",
+        valueOptions: ["Read", "Delivered", "No delivery confirmation", "Receipt unknown", "Read locally", "Unread locally", "Read state unknown", "State unknown", "System event"],
+        renderCell: (params) => <MessageStatus receipt={params.row.presentation.receipt} />,
+      },
+      {
         field: "type_family",
         headerName: "Type",
         minWidth: 150,
@@ -187,6 +176,8 @@ export default function DiscussionBrowser({
       {
         field: "media_path",
         headerName: "Media",
+        filterable: false,
+        sortable: false,
         minWidth: 90,
         renderCell: (params) =>
           params.row.attachments.length > 0 ? (
@@ -205,8 +196,16 @@ export default function DiscussionBrowser({
             <span>-</span>
           ),
       },
+      {
+        field: "inspect", headerName: "", width: 48, sortable: false, filterable: false, disableColumnMenu: true,
+        renderCell: (params) => <IconButton size="small" aria-label="Inspect record" onClick={() => setSelectedMessageId(params.row.id)}><InfoOutlinedIcon fontSize="small" /></IconButton>,
+      },
     ],
     [],
+  );
+  const columns = React.useMemo(
+    () => layout.applyLayout(baseColumns),
+    [baseColumns, layout.applyLayout],
   );
 
   const selectedConversation = conversations.find(
@@ -273,7 +272,7 @@ export default function DiscussionBrowser({
                 // Correspondents are never hidden by the time scope — a quiet
                 // contact is still evidence the relationship exists — but ones
                 // with nothing in the window are de-emphasised.
-                opacity: conversation.in_window_count === 0 ? 0.45 : 1,
+                opacity: conversation.in_window_count + (conversation.in_window_event_count ?? 0) === 0 ? 0.45 : 1,
               }}
             >
               <Box sx={{ minWidth: 0, width: "100%" }}>
@@ -325,6 +324,7 @@ export default function DiscussionBrowser({
                     variant="outlined"
                     label={`out ${conversation.outgoing_count}`}
                   />
+                  {(conversation.event_count ?? 0) > 0 && <Chip size="small" variant="outlined" label={`${conversation.event_count} event${conversation.event_count === 1 ? "" : "s"}`} />}
                   {conversation.media_count > 0 ? (
                     <Chip
                       size="small"
@@ -380,6 +380,13 @@ export default function DiscussionBrowser({
               width: { xs: "100%", md: "auto" },
             }}
           >
+            <FilteredChip
+              active={filtered}
+              onClear={() => {
+                onSearchChange("");
+                onFilterModelChange(EMPTY_FILTER_MODEL);
+              }}
+            />
             <TextField
               size="small"
               value={searchValue}
@@ -413,11 +420,14 @@ export default function DiscussionBrowser({
             </ToggleButtonGroup>
           </Stack>
         </Stack>
+        {selectedConversation && <Typography variant="caption" sx={{ px: 1.5, pb: 0.5, color: "text.secondary" }}>
+          {selectedConversation.message_count} messages · {selectedConversation.event_count ?? 0} conversation event{selectedConversation.event_count === 1 ? "" : "s"}
+        </Typography>}
         <Divider />
         {viewMode === "bubbles" ? (
           <>
             <BubbleThread
-              messages={messages}
+              messages={messageViews}
               loading={messagesLoading}
               selectedMessageId={selectedMessageId}
               onSelectMessage={(message) => setSelectedMessageId(message.id)}
@@ -436,7 +446,7 @@ export default function DiscussionBrowser({
               }}
             >
               <Typography variant="caption" sx={{ color: "text.secondary" }}>
-                {messageRowCount} messages
+                {messageRowCount} items
               </Typography>
               <Pagination
                 count={totalBubblePages}
@@ -455,7 +465,18 @@ export default function DiscussionBrowser({
         ) : (
           <Box sx={{ flex: 1, minHeight: 0 }}>
             <DataGridPro
-              rows={messages}
+              key={layout.key}
+              {...layout.gridProps}
+              slots={layout.slots}
+              slotProps={layout.slotProps}
+              filterModel={tableFilterModel}
+              onFilterModelChange={onFilterModelChange}
+              sortModel={tableSortModel}
+              onSortModelChange={onSortModelChange}
+              rows={messageViews}
+              filterMode="server"
+              sortingMode="server"
+              onRowDoubleClick={(params) => setSelectedMessageId(params.row.id)}
               columns={columns}
               loading={messagesLoading}
               rowCount={messageRowCount}
@@ -463,18 +484,16 @@ export default function DiscussionBrowser({
               paginationMode="server"
               paginationModel={paginationModel}
               onPaginationModelChange={onPaginationModelChange}
-              pageSizeOptions={[25, 50, 100, 250]}
+              pageSizeOptions={DISCUSSION_PAGE_SIZES}
               density="compact"
               showToolbar
               disableRowSelectionOnClick
-              getDetailPanelContent={(params) => (
-                <MessageDetailPanel row={params.row as DiscussionMessageRow} />
-              )}
-              getDetailPanelHeight={() => 420}
+
             />
           </Box>
         )}
       </Box>
+      <MessageInspector message={messageViews.find(message => message.id === selectedMessageId) ?? null} onClose={() => setSelectedMessageId(null)} />
     </Box>
   );
 }

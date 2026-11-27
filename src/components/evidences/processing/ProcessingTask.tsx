@@ -24,6 +24,9 @@ import ParserActivityStatus, {
   ParserProgressPayload,
 } from "./ParserActivityStatus";
 
+import CoverageStatus from "../CoverageStatus";
+import type { Coverage } from "../../../dbutils/coverage";
+
 interface ProcessingTaskProps {
   evidence: Evidence;
   onComplete?: () => void;
@@ -77,17 +80,10 @@ function stepForPhase(phase?: ProcessingPhase): number | null {
   }
 }
 
-function isCancelled(status: number) {
-  return status < 0;
+function isStopped(status: number) {
+  return status < 0 && status !== -2;
 }
 
-function cancelledPhaseLabel(status: number): string {
-  if (status === -1) return "Cancelled during Indexing";
-  if (status === -2) return "Cancellation requested";
-  if (status === -3) return "Cancelled during File Identification";
-  if (status === -4) return "Cancelled during Artifact Extraction";
-  return "Cancelled";
-}
 
 const ProcessingTask: React.FC<ProcessingTaskProps> = ({
   evidence,
@@ -97,6 +93,7 @@ const ProcessingTask: React.FC<ProcessingTaskProps> = ({
   const evidenceId = evidence.id;
   const evidenceName = evidence.name;
   const status = evidence.status;
+  const [coverage, setCoverage] = useState<Coverage | null>(null);
 
   // Seed the active pipeline step from the DB status at mount time.
   const [activeStep, setActiveStep] = useState<number>(stepForStatus(status));
@@ -225,6 +222,13 @@ const ProcessingTask: React.FC<ProcessingTaskProps> = ({
       setProgress(null);
       setParserActivity(null);
 
+      if (result.outcome === "recoveryStopped") {
+        setMainProgress("Recovery stopped. Existing analysis remains reviewable.");
+        setMainColor("success");
+        onComplete?.();
+        return;
+      }
+
       if (result.outcome === "resetToNotProcessed") {
         setMainProgress(
           "No active processing task remained. Partial analysis was removed; preprocessing is required.",
@@ -252,29 +256,27 @@ const ProcessingTask: React.FC<ProcessingTaskProps> = ({
     return (
       <ListItem
         secondaryAction={
-          <IconButton edge="end" aria-label="preview">
+          <IconButton edge="end" aria-label="preview" onClick={() => navigate(`/evidences/investigate/${evidenceId}`)}>
             <Preview />
           </IconButton>
         }
       >
         <ListItemAvatar>
-          <Avatar sx={{ background: "green" }}>
-            <Check />
+          <Avatar sx={{ bgcolor: coverage?.state === "complete" ? "success.main" : "warning.main" }}>
+            {coverage?.state === "complete" ? <Check /> : <Warning />}
           </Avatar>
         </ListItemAvatar>
-        <ListItemText
+        <ListItemText slotProps={{ secondary: { component: "div" } }}
           primary={evidenceName}
           secondary={
-            status >= 6
-              ? "Processing fully completed"
-              : "Artefact parsing complete — ready for review"
+            <CoverageStatus evidenceId={evidenceId} status={status} onAssessment={setCoverage} />
           }
         />
       </ListItem>
     );
   }
 
-  if (isCancelled(status)) {
+  if (isStopped(status)) {
     return (
       <ListItem>
         <ListItemAvatar>
@@ -282,16 +284,17 @@ const ProcessingTask: React.FC<ProcessingTaskProps> = ({
             <Warning />
           </Avatar>
         </ListItemAvatar>
-        <ListItemText
+        <ListItemText slotProps={{ secondary: { component: "div" } }}
           primary={
             <Typography variant="subtitle1" sx={{ fontWeight: "bold" }}>
               {evidenceName} ({evidence.type})
             </Typography>
           }
           secondary={
-            <Typography variant="body2" sx={{ color: "warning.main" }}>
-              {cancelledPhaseLabel(status)}
-            </Typography>
+            <>
+              <Typography variant="body2">Processing stopped · retained analysis</Typography>
+              <CoverageStatus evidenceId={evidenceId} status={status} />
+            </>
           }
         />
       </ListItem>

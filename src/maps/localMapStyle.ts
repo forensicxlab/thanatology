@@ -1,8 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { layers, namedFlavor } from "@protomaps/basemaps";
-import maplibregl, { type LayerSpecification, type StyleSpecification } from "maplibre-gl";
+import * as maplibregl from "maplibre-gl";
+import maplibreWorkerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
+import type { LayerSpecification, StyleSpecification } from "maplibre-gl";
 import { PMTiles, Protocol, type RangeResponse, type Source } from "pmtiles";
 import type { MapStorageStatus } from "./types";
+import { decodeMapAsset } from "./localMapAssets";
 
 export const OFFLINE_BLANK_STYLE: StyleSpecification = {
   version: 8,
@@ -56,6 +59,9 @@ function assetRelativePath(rawUrl: string): string {
 
 function ensureProtocolsRegistered() {
   if (protocolsRegistered) return;
+  // MapLibre 6's default sibling URL points into Vite's dependency cache in
+  // development and is not emitted automatically in production builds.
+  maplibregl.setWorkerUrl(maplibreWorkerUrl);
   maplibregl.addProtocol("pmtiles", pmtilesProtocol.tile);
   maplibregl.addProtocol("thanatology-map", async (request, abortController) => {
     abortController.signal.throwIfAborted();
@@ -63,7 +69,7 @@ function ensureProtocolsRegistered() {
       relativePath: assetRelativePath(request.url),
     });
     abortController.signal.throwIfAborted();
-    return { data: Uint8Array.from(bytes) };
+    return { data: decodeMapAsset(bytes, request.type) };
   });
   protocolsRegistered = true;
 }

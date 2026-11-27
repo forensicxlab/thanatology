@@ -1,5 +1,5 @@
 import * as React from "react";
-import maplibregl from "maplibre-gl";
+import * as maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { useTheme } from "@mui/material/styles";
 import {
@@ -177,7 +177,8 @@ export default function LocationMap({
   const selectSharedContextRef = React.useRef<(index: number) => void>(() => {});
   const cursorRef = React.useRef<number | null>(cursorMs ?? null);
 
-  const [mapReady, setMapReady] = React.useState(false);
+  // Readiness belongs to one map instance; a replacement starts unloaded.
+  const [readyMap, setReadyMap] = React.useState<maplibregl.Map | null>(null);
   const [mapStatusLoaded, setMapStatusLoaded] = React.useState(false);
   const [mapStatus, setMapStatus] = React.useState<MapStorageStatus | null>(null);
   const [mapStyleInfo, setMapStyleInfo] =
@@ -606,6 +607,9 @@ export default function LocationMap({
       return;
     }
     mapRef.current = map;
+    map.on("error", (event) => {
+      setBasemapError(event.error?.message ?? "The local map renderer failed to load a resource.");
+    });
     map.addControl(
       new maplibregl.NavigationControl({
         showCompass: true,
@@ -618,6 +622,7 @@ export default function LocationMap({
     resizeObserver.observe(containerRef.current);
 
     map.on("load", () => {
+      setBasemapError(null);
       map.addSource("track", { type: "geojson", data: emptyLines() });
       map.addSource("fixes", { type: "geojson", data: emptyPoints() });
       map.addSource("photo-context", {
@@ -783,20 +788,20 @@ export default function LocationMap({
         const index = Number(event.features?.[0]?.properties?.idx);
         if (Number.isInteger(index)) selectSharedContextRef.current(index);
       });
-      setMapReady(true);
+      setReadyMap(map);
     });
 
     return () => {
       resizeObserver.disconnect();
       map.remove();
       mapRef.current = null;
-      setMapReady(false);
+      setReadyMap(null);
     };
   }, [mapStatus, mapStatusLoaded, theme.palette.mode]);
 
   React.useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady) return;
+    if (!map || map !== readyMap) return;
     (map.getSource("fixes") as maplibregl.GeoJSONSource | undefined)?.setData(
       pointsFc,
     );
@@ -836,7 +841,7 @@ export default function LocationMap({
       }
     }
   }, [
-    mapReady,
+    readyMap,
     pointsFc,
     trackFc,
     points,
@@ -848,7 +853,7 @@ export default function LocationMap({
 
   React.useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady) return;
+    if (!map || map !== readyMap) return;
     const selected =
       presentedSelectedObservationId == null
         ? null
@@ -877,11 +882,11 @@ export default function LocationMap({
           ]
         : [],
     });
-  }, [mapReady, points, presentedSelectedObservationId]);
+  }, [readyMap, points, presentedSelectedObservationId]);
 
   React.useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady) return;
+    if (!map || map !== readyMap) return;
     const selectedIsVisible =
       selectedContext != null &&
       ((selectedContext.contextKind === "photo" && showPhotoContext) ||
@@ -913,7 +918,7 @@ export default function LocationMap({
           : [],
     });
   }, [
-    mapReady,
+    readyMap,
     selectedContext,
     showPhotoContext,
     showSharedLocationContext,
@@ -921,7 +926,7 @@ export default function LocationMap({
 
   React.useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady) return;
+    if (!map || map !== readyMap) return;
     const setVisibility = (id: string, visible: boolean) => {
       if (map.getLayer(id)) {
         map.setLayoutProperty(id, "visibility", visible ? "visible" : "none");
@@ -936,7 +941,7 @@ export default function LocationMap({
       showSharedLocationContext,
     );
   }, [
-    mapReady,
+    readyMap,
     showTrack,
     showPoints,
     showHeatmap,
@@ -946,7 +951,7 @@ export default function LocationMap({
 
   React.useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady || !mapStyleInfo) return;
+    if (!map || map !== readyMap || !mapStyleInfo) return;
     if (mapStyleInfo.hasTerrain) {
       map.setTerrain(
         show3d ? { source: "thanatology-terrain", exaggeration: 1 } : null,
@@ -960,11 +965,11 @@ export default function LocationMap({
       );
     }
     map.easeTo({ pitch: show3d ? 55 : 0, duration: 350 });
-  }, [mapReady, mapStyleInfo, show3d]);
+  }, [readyMap, mapStyleInfo, show3d]);
 
   React.useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady) return;
+    if (!map || map !== readyMap) return;
 
     const currentSource = map.getSource("current") as
       | maplibregl.GeoJSONSource
@@ -1042,7 +1047,7 @@ export default function LocationMap({
         })),
     });
   }, [
-    mapReady,
+    readyMap,
     presentedCursor,
     current,
     points,

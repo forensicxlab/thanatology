@@ -1,5 +1,5 @@
 use crate::modules::th_paths::main_database_path;
-use exhume_body::Body;
+use exhume_body::{Body, BodyOpenOptions};
 use exhume_filesystem::detected_fs::{detect_filesystem, DetectedFs, ImageStream, KeyMaterial};
 use exhume_filesystem::directory_export::{
     export_directory, DirectoryExportControl, DirectoryExportError, DirectoryExportOptions,
@@ -265,6 +265,7 @@ struct PreparedDirectoryExport {
     evidence_type: String,
     evidence_path: PathBuf,
     registered_source_path: String,
+    body_open_options: Arc<BodyOpenOptions>,
     partition: PreparedPartition,
     directory_identifier: u64,
     logical_path: String,
@@ -677,6 +678,7 @@ async fn load_prepared_context_at_paths(
         evidence_type,
         evidence_path,
         registered_source_path: evidence_path_text,
+        body_open_options: Arc::new(BodyOpenOptions::default()),
         partition: PreparedPartition {
             kind,
             first_byte_addr,
@@ -699,14 +701,19 @@ async fn load_prepared_context(
         .path()
         .app_local_data_dir()
         .map_err(|error| format!("Failed to locate application data: {error}"))?;
-    load_prepared_context_at_paths(
+    let mut prepared = load_prepared_context_at_paths(
         &main_db_path,
         &base_dir
             .join("evidences")
             .join(format!("{}.db", request.evidence_id)),
         request,
     )
-    .await
+    .await?;
+    prepared.body_open_options = crate::modules::th_image_credentials::body_open_options(
+        app,
+        &prepared.registered_source_path,
+    )?;
+    Ok(prepared)
 }
 
 fn emit_snapshot(app: &AppHandle, snapshot: &DirectoryExportJobSnapshot) {
@@ -762,7 +769,7 @@ fn open_dedicated_filesystem(
     }
 
     let path = prepared.evidence_path.to_string_lossy().into_owned();
-    let body = Body::try_new(path.clone(), "auto")
+    let body = Body::open(path.clone(), "auto", &prepared.body_open_options)
         .map_err(|error| format!("Unable to open evidence source '{path}': {error}"))?;
     let image_size = body.get_image_size();
     let partition_size = effective_partition_size(
@@ -977,13 +984,16 @@ async fn run_directory_export_job(
     job_id: String,
     prepared: PreparedDirectoryExport,
     cancel: Arc<AtomicBool>,
+    update_work: crate::modules::update_activity::WorkLease,
 ) {
     update_and_emit(&registry, &app, &job_id, mark_job_started);
 
     let progress_registry = registry.clone();
     let progress_app = app.clone();
     let progress_job_id = job_id.clone();
+    let blocking_work = update_work.for_task();
     let execution = tokio::task::spawn_blocking(move || {
+        let _update_work = blocking_work;
         let mut emission_gate = ProgressEmissionGate::default();
         execute_prepared_export(prepared, cancel, |progress| {
             let should_emit = emission_gate.should_emit(&progress, Instant::now());
@@ -1065,6 +1075,7 @@ pub async fn start_directory_export(
     state: State<'_, DirectoryExportState>,
     request: StartDirectoryExportRequest,
 ) -> Result<DirectoryExportJobSnapshot, String> {
+    let update_work = crate::modules::th_updater::begin_work(&app, "Directory exports")?;
     let prepared = load_prepared_context(&app, &request).await?;
     let job_id = request.operation_id;
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1098,7 +1109,12 @@ pub async fn start_directory_export(
 
     let registry = state.registry.clone();
     tauri::async_runtime::spawn(run_directory_export_job(
-        app, registry, job_id, prepared, cancel,
+        app,
+        registry,
+        job_id,
+        prepared,
+        cancel,
+        update_work,
     ));
     Ok(snapshot)
 }
@@ -1133,6 +1149,54 @@ pub fn cancel_directory_export(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encrypted_ewf_directory_export_reopens_with_credentials_without_disclosing_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("filesystem.E01");
+        std::fs::write(
+            &source,
+            include_bytes!("../../tests/fixtures/encrypted-ext2.E01"),
+        )
+        .unwrap();
+        let destination = directory.path().join("exports");
+        std::fs::create_dir(&destination).unwrap();
+        let prepared = PreparedDirectoryExport {
+            evidence_id: 1,
+            partition_id: 1,
+            directory_system_file_id: 1,
+            evidence_type: "Logical Disk image".into(),
+            evidence_path: source.clone(),
+            registered_source_path: source.to_string_lossy().into_owned(),
+            body_open_options: Arc::new(
+                BodyOpenOptions::default().with_password(b" fixture password "),
+            ),
+            partition: PreparedPartition {
+                kind: "logical".into(),
+                first_byte_addr: 0,
+                size_bytes: 65_536,
+                fvek_hex: None,
+            },
+            directory_identifier: 2,
+            logical_path: "/".into(),
+            output_name: "root".into(),
+            destination_parent: destination,
+        };
+        let completion =
+            execute_prepared_export(prepared, Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+        assert_eq!(completion.files_exported, 1);
+        assert_eq!(
+            std::fs::read(completion.output_path.join("note.txt")).unwrap(),
+            b"Thanatology encrypted EWF filesystem fixture.\n"
+        );
+        let manifest = std::fs::read_to_string(completion.manifest_path).unwrap();
+        assert!(!manifest.contains("fixture password"));
+        assert!(!manifest.contains("body_open_options"));
+        assert_eq!(
+            std::fs::read(source).unwrap(),
+            include_bytes!("../../tests/fixtures/encrypted-ext2.E01")
+        );
+    }
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
@@ -1263,7 +1327,7 @@ mod tests {
             done.expect("terminal snapshot").status,
             DirectoryExportJobStatus::Completed
         );
-        assert_eq!(registry.cancel("missing").0, false);
+        assert!(!registry.cancel("missing").0);
     }
 
     #[test]
@@ -1340,7 +1404,7 @@ mod tests {
         );
         #[cfg(unix)]
         {
-            let backslash_name = root.join(r"\Cases");
+            let backslash_name = root.join(std::ffi::OsString::from(r"\Cases"));
             std::fs::create_dir(&backslash_name).expect("backslash directory fixture");
             let (_, resolved) = resolve_folder_source_directory(&root, r"/\Cases")
                 .expect("preserve legal backslash component");
@@ -1464,6 +1528,7 @@ mod tests {
             evidence_type: "Folder".to_string(),
             evidence_path: source_root.clone(),
             registered_source_path: source_root.to_string_lossy().into_owned(),
+            body_open_options: Arc::new(BodyOpenOptions::default()),
             partition: PreparedPartition {
                 kind: "folder".to_string(),
                 first_byte_addr: 0,
@@ -1530,11 +1595,9 @@ mod tests {
             | DirectoryExportJobStage::Cancelled
             | DirectoryExportJobStage::Failed => 5,
         };
-        assert!(
-            stages
-                .windows(2)
-                .all(|pair| stage_rank(pair[0]) <= stage_rank(pair[1]))
-        );
+        assert!(stages
+            .windows(2)
+            .all(|pair| stage_rank(pair[0]) <= stage_rank(pair[1])));
     }
 
     #[test]
@@ -1557,6 +1620,7 @@ mod tests {
             evidence_type: "Folder".to_string(),
             evidence_path: source_root.clone(),
             registered_source_path: source_root.to_string_lossy().into_owned(),
+            body_open_options: Arc::new(BodyOpenOptions::default()),
             partition: PreparedPartition {
                 kind: "folder".to_string(),
                 first_byte_addr: 0,

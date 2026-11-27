@@ -2,9 +2,11 @@ use super::tools::QueryParsedArtifactsTool;
 use crate::AiConfig;
 use exhume_agent::agent::{AgentToolContext, AgentToolProvider, ExhumeAgent};
 use exhume_agent::config::AgentConfig;
+use exhume_agent::investigation::{
+    CaseBrief, HumanDecision, InvestigationSnapshot, ReviewStatus, StepProposal,
+};
 use exhume_agent::paths;
 use exhume_agent::policy::{AgentOptions, AgentPolicy};
-use exhume_agent::report;
 use exhume_agent::session::{persist_agent_event, AgentSession, AgentSessionSnapshot};
 use exhume_agent::ui::{unique_id, AgentEvent, ApprovalRequest, UiEvent, UiHandle};
 use rig::tool::ToolDyn;
@@ -31,6 +33,7 @@ pub struct AgentRuntimeState {
 
 #[derive(Clone)]
 struct ManagedAgentSession {
+    update_work: crate::modules::update_activity::WorkLease,
     session: AgentSession,
     pool: Arc<SqlitePool>,
     evidence_name: String,
@@ -103,6 +106,13 @@ struct ThanatologyToolProvider {
 }
 
 impl AgentToolProvider for ThanatologyToolProvider {
+    fn tool_destinations(
+        &self,
+        name: &str,
+    ) -> Option<Vec<exhume_agent::investigation::ProcessingDestination>> {
+        (name == "query_parsed_artifacts").then(Vec::new)
+    }
+
     fn tools(&self, _context: &AgentToolContext) -> Vec<Box<dyn ToolDyn>> {
         vec![Box::new(QueryParsedArtifactsTool::new(
             self.pool.clone(),
@@ -114,6 +124,7 @@ impl AgentToolProvider for ThanatologyToolProvider {
 
 #[tauri::command]
 pub async fn open_agent_window(app: AppHandle, evidence_id: i64) -> Result<(), String> {
+    let _update_work = crate::modules::th_updater::begin_work(&app, "Opening an agent workspace")?;
     if evidence_id <= 0 {
         return Err("Evidence ID must be positive.".to_string());
     }
@@ -157,6 +168,8 @@ pub async fn open_agent_session(
     state: State<'_, AgentRuntimeState>,
     request: OpenAgentSessionRequest,
 ) -> Result<AgentWorkspaceSnapshot, String> {
+    let _update_work =
+        crate::modules::th_updater::begin_work(window.app_handle(), "AI investigation")?;
     if request.evidence_id <= 0 {
         return Err("Evidence ID must be positive.".to_string());
     }
@@ -181,19 +194,9 @@ pub async fn open_agent_session(
     let db_path = evidence_db_path(&app, request.evidence_id)?;
     let pool = Arc::new(open_existing_pool(&db_path).await?);
     let evidence = load_evidence_metadata(&pool, request.evidence_id).await?;
-    let ai_config = crate::load_ai_config(app.clone()).await?;
-
-    if request.reporting_enabled {
-        report::initialize_report(
-            &pool,
-            &db_path,
-            &evidence.path,
-            evidence.evidence_type == "Folder",
-            evidence.evidence_type == "Logical Disk image",
-        )
-        .await
-        .map_err(|error| format!("Failed to initialize the digital report: {error}"))?;
-    }
+    let body_options =
+        crate::modules::th_image_credentials::body_open_options(&app, &evidence.path)?;
+    let ai_config = crate::load_ai_config_with_secrets(app.clone()).await?;
 
     let extraction_dir = paths::extraction_dir_for_db(&db_path);
     tokio::fs::create_dir_all(&extraction_dir)
@@ -222,10 +225,11 @@ pub async fn open_agent_session(
         db_path.clone(),
         pool.clone(),
         evidence.evidence_type == "Logical Disk image",
-        request.reporting_enabled,
+        true,
         Some(ui),
         options,
     )
+    .with_body_open_options(body_options)
     .with_tool_provider(Arc::new(ThanatologyToolProvider {
         app: app.clone(),
         pool: (*pool).clone(),
@@ -236,6 +240,7 @@ pub async fn open_agent_session(
         .map_err(|error| format!("Failed to open agent session: {error}"))?;
 
     let managed = ManagedAgentSession {
+        update_work: _update_work,
         session,
         pool: pool.clone(),
         evidence_name: evidence.name,
@@ -254,6 +259,7 @@ pub async fn open_agent_session(
         managed.pool.clone(),
         state.approvals.clone(),
         receiver,
+        managed.update_work.for_task(),
     );
     workspace_snapshot(&managed).await
 }
@@ -268,6 +274,142 @@ pub async fn get_agent_session(
     workspace_snapshot(&managed).await
 }
 
+/// Progress reads omit history and whole-index counts while a turn is running.
+#[tauri::command]
+pub async fn get_agent_progress(
+    window: WebviewWindow,
+    state: State<'_, AgentRuntimeState>,
+    session_id: String,
+) -> Result<InvestigationSnapshot, String> {
+    let managed = session_for_window(&state, &session_id, window.label()).await?;
+    let snapshot = managed
+        .session
+        .investigation_snapshot()
+        .await
+        .map_err(|error| format!("Cannot load investigation progress: {error}"))?;
+    if snapshot.session_id != session_id {
+        return Err("The progress record does not belong to this session.".into());
+    }
+    session_for_window(&state, &session_id, window.label()).await?;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn get_agent_report(
+    window: WebviewWindow,
+    state: State<'_, AgentRuntimeState>,
+    session_id: String,
+    expected_revision: i64,
+) -> Result<super::report::AgentReport, String> {
+    let managed = session_for_window(&state, &session_id, window.label()).await?;
+    let before = managed
+        .session
+        .investigation_snapshot()
+        .await
+        .map_err(|error| format!("Cannot load the report revision: {error}"))?;
+    if before.session_id != session_id {
+        return Err("The report does not belong to this session.".into());
+    }
+    let report_path = before.report_path.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        super::report::read_saved_report(&before, expected_revision)
+    })
+    .await
+    .map_err(|error| format!("Report preview could not finish: {error}"))??;
+    let after = managed
+        .session
+        .investigation_snapshot()
+        .await
+        .map_err(|error| format!("Cannot verify the report revision: {error}"))?;
+    super::report::check_revision(&after, expected_revision)?;
+    if after.session_id != session_id || after.report_path != report_path {
+        return Err("The report changed while it was being read. Refresh before retrying.".into());
+    }
+    // Closing or replacing a session during the read must not return its contents.
+    session_for_window(&state, &session_id, window.label()).await?;
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn prepare_agent_case(
+    window: WebviewWindow,
+    state: State<'_, AgentRuntimeState>,
+    session_id: String,
+    brief: CaseBrief,
+) -> Result<InvestigationSnapshot, String> {
+    let _work = crate::modules::th_updater::begin_work(
+        window.app_handle(),
+        "Preparing investigation scope",
+    )?;
+    let managed = session_for_window(&state, &session_id, window.label()).await?;
+    managed
+        .session
+        .prepare_case_with_configured_destinations(brief)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn decide_agent_step(
+    window: WebviewWindow,
+    state: State<'_, AgentRuntimeState>,
+    session_id: String,
+    step_id: String,
+    decision: HumanDecision,
+    rationale: String,
+) -> Result<InvestigationSnapshot, String> {
+    let _work = crate::modules::th_updater::begin_work(
+        window.app_handle(),
+        "Recording investigator decision",
+    )?;
+    let managed = session_for_window(&state, &session_id, window.label()).await?;
+    managed
+        .session
+        .decide_step(&step_id, decision, &rationale)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn review_agent_finding(
+    window: WebviewWindow,
+    state: State<'_, AgentRuntimeState>,
+    session_id: String,
+    finding_id: String,
+    review: ReviewStatus,
+    rationale: String,
+) -> Result<InvestigationSnapshot, String> {
+    let _work = crate::modules::th_updater::begin_work(
+        window.app_handle(),
+        "Reviewing investigation finding",
+    )?;
+    let managed = session_for_window(&state, &session_id, window.label()).await?;
+    managed
+        .session
+        .review_finding(&finding_id, review, &rationale)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn propose_agent_steps(
+    window: WebviewWindow,
+    state: State<'_, AgentRuntimeState>,
+    session_id: String,
+    proposals: Vec<StepProposal>,
+) -> Result<InvestigationSnapshot, String> {
+    let _work = crate::modules::th_updater::begin_work(
+        window.app_handle(),
+        "Proposing investigation scope",
+    )?;
+    let managed = session_for_window(&state, &session_id, window.label()).await?;
+    managed
+        .session
+        .propose_steps(proposals)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 pub async fn submit_agent_turn(
     window: WebviewWindow,
@@ -276,6 +418,8 @@ pub async fn submit_agent_turn(
     instruction: String,
     turn_id: Option<String>,
 ) -> Result<AgentTurnResponse, String> {
+    let _update_work =
+        crate::modules::th_updater::begin_work(window.app_handle(), "AI investigation")?;
     let managed = session_for_window(&state, &session_id, window.label()).await?;
     let (turn_id, content) = managed
         .session
@@ -330,6 +474,8 @@ pub async fn clear_agent_session(
     state: State<'_, AgentRuntimeState>,
     session_id: String,
 ) -> Result<(), String> {
+    let _update_work =
+        crate::modules::th_updater::begin_work(window.app_handle(), "AI investigation")?;
     session_for_window(&state, &session_id, window.label())
         .await?
         .session
@@ -489,9 +635,8 @@ async fn close_sessions_for_window(state: &AgentRuntimeState, window_label: &str
         .read()
         .await
         .iter()
-        .filter_map(|(session_id, managed)| {
-            (managed.window_label == window_label).then(|| session_id.clone())
-        })
+        .filter(|&(_session_id, managed)| managed.window_label == window_label)
+        .map(|(session_id, _managed)| session_id.clone())
         .collect::<Vec<_>>();
 
     for session_id in session_ids {
@@ -515,9 +660,8 @@ pub(crate) async fn close_agent_sessions_for_evidence(
         .read()
         .await
         .iter()
-        .filter_map(|(session_id, managed)| {
-            (managed.session.evidence_id() == evidence_id).then(|| session_id.clone())
-        })
+        .filter(|&(_session_id, managed)| managed.session.evidence_id() == evidence_id)
+        .map(|(session_id, _managed)| session_id.clone())
         .collect::<Vec<_>>();
 
     let mut errors = Vec::new();
@@ -542,8 +686,12 @@ fn spawn_event_forwarder(
     pool: Arc<SqlitePool>,
     approvals: Arc<Mutex<HashMap<String, PendingApproval>>>,
     mut receiver: tokio::sync::mpsc::Receiver<UiEvent>,
+    update_work: crate::modules::update_activity::WorkLease,
 ) {
     tauri::async_runtime::spawn(async move {
+        // Keep the application alive until the session and its final audit
+        // events have finished, including after its window is destroyed.
+        let _update_work = update_work;
         while let Some(ui_event) = receiver.recv().await {
             let event = ui_event.event().clone();
             if let UiEvent::ApprovalRequest {
@@ -685,6 +833,9 @@ fn agent_config(config: AiConfig) -> AgentConfig {
         model: config.model,
         endpoint: config.endpoint,
         api_key: config.api_key,
+        auth_mode: config.auth_mode,
+        account_id: config.account_id,
+        runtime_path: config.runtime_path,
         llm_endpoint: None,
         image_endpoint: None,
         audio_endpoint: None,

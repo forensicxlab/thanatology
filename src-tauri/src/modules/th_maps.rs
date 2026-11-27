@@ -384,7 +384,7 @@ fn list_packs(root: &Path, active_id: Option<&str>) -> Vec<MapPackSummary> {
             attribution: manifest.attribution,
         });
     }
-    packs.sort_by(|left, right| right.created_at_unix.cmp(&left.created_at_unix));
+    packs.sort_by_key(|pack| std::cmp::Reverse(pack.created_at_unix));
     packs
 }
 
@@ -505,6 +505,7 @@ pub async fn set_map_storage_root(
     selected_directory: Option<String>,
     move_existing: bool,
 ) -> Result<MapStorageStatus, String> {
+    let _update_work = crate::modules::th_updater::begin_work(&app, "Map storage operations")?;
     let mut settings = load_settings(&app)?;
     let old_root = configured_root(&app, &settings)?;
     let new_root = match selected_directory.as_deref().map(str::trim) {
@@ -547,6 +548,7 @@ pub async fn set_map_storage_root(
 
 #[tauri::command]
 pub fn activate_map_pack(app: AppHandle, pack_id: String) -> Result<(), String> {
+    let _update_work = crate::modules::th_updater::begin_work(&app, "Map storage operations")?;
     if !safe_id(&pack_id) {
         return Err("Invalid map pack identifier.".to_string());
     }
@@ -562,6 +564,7 @@ pub fn activate_map_pack(app: AppHandle, pack_id: String) -> Result<(), String> 
 
 #[tauri::command]
 pub fn remove_map_pack(app: AppHandle, pack_id: String) -> Result<(), String> {
+    let _update_work = crate::modules::th_updater::begin_work(&app, "Map storage operations")?;
     if !safe_id(&pack_id) {
         return Err("Invalid map pack identifier.".to_string());
     }
@@ -585,6 +588,7 @@ pub fn discard_map_download(
     state: State<'_, MapDownloadState>,
     download_id: String,
 ) -> Result<(), String> {
+    let _update_work = crate::modules::th_updater::begin_work(&app, "Map storage operations")?;
     if state.active.load(Ordering::SeqCst) {
         return Err("Cancel the active map download before discarding it.".to_string());
     }
@@ -1254,6 +1258,7 @@ pub async fn download_map_pack(
     state: State<'_, MapDownloadState>,
     request: DownloadMapPackRequest,
 ) -> Result<MapPackManifest, String> {
+    let _update_work = crate::modules::th_updater::begin_work(&app, "Map storage operations")?;
     if state
         .active
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1433,6 +1438,7 @@ pub async fn import_map_pack(
     state: State<'_, MapDownloadState>,
     request: ImportMapPackRequest,
 ) -> Result<MapPackManifest, String> {
+    let _update_work = crate::modules::th_updater::begin_work(&app, "Map storage operations")?;
     if state
         .active
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)

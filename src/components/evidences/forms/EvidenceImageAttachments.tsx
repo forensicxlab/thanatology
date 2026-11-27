@@ -112,6 +112,7 @@ const EvidenceImageAttachments: React.FC<EvidenceImageAttachmentsProps> = ({
       stopStream();
       setAvailableCameras([]);
       setSelectedCameraId("");
+      setCameraError(null);
       return;
     }
 
@@ -297,7 +298,7 @@ const EvidenceImageAttachments: React.FC<EvidenceImageAttachmentsProps> = ({
           const granted = await requestCameraPermission();
           if (!granted) {
             setCameraError(
-              "Camera access was denied by macOS. Allow it for Thanatology and reopen the capture dialog.",
+              "Camera access was denied by macOS. Enable Thanatology in System Settings › Privacy & Security › Camera, then reopen the capture dialog.",
             );
             return;
           }
@@ -334,6 +335,12 @@ const EvidenceImageAttachments: React.FC<EvidenceImageAttachmentsProps> = ({
           Capture With Camera
         </Button>
       </Stack>
+      {/* Permission failures happen before the dialog opens; show them here. */}
+      {!cameraOpen && cameraError && (
+        <Alert severity="warning" onClose={() => setCameraError(null)}>
+          {cameraError}
+        </Alert>
+      )}
       <input
         ref={fileInputRef}
         type="file"

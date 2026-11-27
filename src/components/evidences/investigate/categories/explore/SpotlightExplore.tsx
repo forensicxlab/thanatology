@@ -3,7 +3,6 @@ import {
   DataGridPro,
   GridActionsCellItem,
   type GridColDef,
-  type GridPaginationModel,
   type GridSortModel,
 } from "@mui/x-data-grid-pro";
 import {
@@ -55,6 +54,21 @@ import {
   renderTimestampCell,
 } from "../mobile/common";
 import TimeFilterBanner from "../../TimeFilterBanner";
+import { usePersistedViewState } from "../../../../../store/viewStateStore";
+import {
+  FilteredChip,
+  sanitizeSortModel,
+  useGridViewIds,
+  usePersistedPagination,
+  usePersistentColumns,
+} from "../common/persistentGrid";
+
+const sanitizeText = (stored: unknown) => (typeof stored === "string" ? stored : undefined);
+/** Spotlight searches only from 3 characters (trigram index). */
+const effectiveSearch = (input: string) => {
+  const trimmed = input.trim();
+  return trimmed.length >= 3 ? trimmed : "";
+};
 
 const PAGE_SIZE_OPTIONS = [25, 50, 100, 250];
 const EMPTY_FACETS: SpotlightExploreFacets = {
@@ -185,19 +199,37 @@ export default function SpotlightExplore({
   const [rowCount, setRowCount] = React.useState(0);
   const [loading, setLoading] = React.useState(false);
   const [facets, setFacets] = React.useState(EMPTY_FACETS);
-  const [searchInput, setSearchInput] = React.useState("");
-  const [search, setSearch] = React.useState("");
-  const [contentType, setContentType] = React.useState("");
-  const [itemKind, setItemKind] = React.useState("");
-  const [sourceStore, setSourceStore] = React.useState("");
-  const [pathRoot, setPathRoot] = React.useState("");
-  const [pagination, setPagination] = React.useState<GridPaginationModel>({
+  const ids = useGridViewIds("spotlight", "spotlight");
+  const viewScope = React.useMemo(
+    () => ({ evidenceId, partitionId, viewId: ids.stateId }),
+    [evidenceId, ids.stateId, partitionId],
+  );
+  const layout = usePersistentColumns(ids.layoutId);
+  const [searchInput, setSearchInput] = usePersistedViewState(viewScope, "search", "", sanitizeText);
+  const [search, setSearch] = React.useState(() => effectiveSearch(searchInput));
+  const [contentType, setContentType] = usePersistedViewState(viewScope, "contentType", "", sanitizeText);
+  const [itemKind, setItemKind] = usePersistedViewState(viewScope, "itemKind", "", sanitizeText);
+  const [sourceStore, setSourceStore] = usePersistedViewState(viewScope, "sourceStore", "", sanitizeText);
+  const [pathRoot, setPathRoot] = usePersistedViewState(viewScope, "pathRoot", "", sanitizeText);
+  const [pagination, setPagination] = usePersistedPagination(viewScope, {
     page: 0,
     pageSize: 50,
   });
-  const [sortModel, setSortModel] = React.useState<GridSortModel>([
-    { field: "updated_ms", sort: "desc" },
-  ]);
+  const [sortModel, setSortModel] = usePersistedViewState<GridSortModel>(
+    viewScope,
+    "sortModel",
+    [{ field: "updated_ms", sort: "desc" }],
+    sanitizeSortModel,
+  );
+  const filtered = searchInput.trim() !== "" || !!(contentType || itemKind || sourceStore || pathRoot);
+  const clearFilters = () => {
+    setSearchInput("");
+    setSearch("");
+    setContentType("");
+    setItemKind("");
+    setSourceStore("");
+    setPathRoot("");
+  };
   const [selected, setSelected] = React.useState<SpotlightExploreRow | null>(null);
   const [detailTab, setDetailTab] = React.useState(0);
   const countCache = React.useRef(new Map<string, number>());
@@ -228,10 +260,7 @@ export default function SpotlightExplore({
   const scopedEnd = timeScope?.endMs ?? null;
 
   React.useEffect(() => {
-    const timer = window.setTimeout(() => {
-      const trimmed = searchInput.trim();
-      setSearch(trimmed.length >= 3 ? trimmed : "");
-    }, 350);
+    const timer = window.setTimeout(() => setSearch(effectiveSearch(searchInput)), 350);
     return () => window.clearTimeout(timer);
   }, [searchInput]);
 
@@ -303,9 +332,13 @@ export default function SpotlightExplore({
     ],
   );
 
+  // New filters restart paging; a remount keeps the remembered page.
+  const previousFilterKey = React.useRef(filterKey);
   React.useEffect(() => {
-    setPagination((current) => ({ ...current, page: 0 }));
-  }, [filterKey]);
+    if (previousFilterKey.current === filterKey) return;
+    previousFilterKey.current = filterKey;
+    setPagination({ page: 0, pageSize: pagination.pageSize });
+  }, [filterKey, pagination.pageSize, setPagination]);
 
   React.useEffect(() => {
     if (!prepared) return;
@@ -367,7 +400,7 @@ export default function SpotlightExplore({
     timeScope,
   ]);
 
-  const columns = React.useMemo<GridColDef<SpotlightExploreRow>[]>(
+  const baseColumns = React.useMemo<GridColDef<SpotlightExploreRow>[]>(
     () => [
       {
         field: "updated_ms",
@@ -428,6 +461,10 @@ export default function SpotlightExplore({
       },
     ],
     [evidenceId, partitionId, onRevealFile],
+  );
+  const columns = React.useMemo(
+    () => layout.applyLayout(baseColumns),
+    [baseColumns, layout.applyLayout],
   );
 
   const parsedDetails = React.useMemo(() => parseDetails(selected), [selected]);
@@ -516,6 +553,7 @@ export default function SpotlightExplore({
           <Typography variant="caption" color="text.secondary">
             {rowCount.toLocaleString()} Spotlight records in the current scope
           </Typography>
+          <FilteredChip active={filtered} onClear={clearFilters} />
           {searchInput.trim().length > 0 && searchInput.trim().length < 3 && (
             <Typography variant="caption" color="warning.main">Enter 3 characters to search.</Typography>
           )}
@@ -531,6 +569,9 @@ export default function SpotlightExplore({
 
       <Paper variant="outlined" sx={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
         <DataGridPro
+          key={layout.key}
+          {...layout.gridProps}
+          slotProps={layout.slotProps}
           rows={rows}
           columns={columns}
           loading={loading}
@@ -550,6 +591,7 @@ export default function SpotlightExplore({
             setDetailTab(0);
           }}
           slots={{
+            ...layout.slots,
             noRowsOverlay: () => (
               <Stack sx={{ height: "100%", alignItems: "center", justifyContent: "center" }}>
                 <Typography color="text.secondary">No Spotlight records match this scope.</Typography>

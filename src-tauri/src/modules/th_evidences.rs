@@ -52,6 +52,7 @@ pub async fn create_case_with_evidence(
     case: CaseInput,
     evidences: Vec<EvidenceInput>,
 ) -> Result<i64, String> {
+    let _update_work = crate::modules::th_updater::begin_work(&app, "Evidence maintenance")?;
     let db_path = main_database_path(&app)?;
     let options = SqliteConnectOptions::new()
         .filename(&db_path)
@@ -159,6 +160,7 @@ pub async fn delete_evidences(
     spatiotemporal_state: State<'_, SpatiotemporalSessionState>,
     evidence_ids: Vec<i64>,
 ) -> Result<EvidenceDeletionResult, String> {
+    let _update_work = crate::modules::th_updater::begin_work(&app, "Evidence maintenance")?;
     let evidence_ids = evidence_ids
         .into_iter()
         .filter(|id| *id > 0)
@@ -208,7 +210,20 @@ pub async fn delete_evidences(
         .connect_with(options)
         .await
         .map_err(|error| format!("Failed to open the main database: {error}"))?;
+    let mut source_paths = Vec::new();
+    for evidence_id in &evidence_ids {
+        if let Ok(source) = crate::fetch_evidence_source(&pool, *evidence_id).await {
+            source_paths.push((*evidence_id, source.path));
+        }
+    }
     let deleted_evidence_ids = delete_main_evidence_records(&pool, &evidence_ids).await?;
+    for (id, path) in source_paths {
+        if deleted_evidence_ids.contains(&id) {
+            app.state::<crate::modules::th_image_credentials::ImageCredentials>()
+                .forget_if_unshared(&pool, &path, id)
+                .await;
+        }
+    }
     pool.close().await;
 
     let mut cleanup_warnings = Vec::new();
@@ -238,6 +253,12 @@ pub async fn delete_evidences(
         }
 
         let extraction_dir = evidence_dir.join(format!("{evidence_id}.extracted"));
+        let assets_dir = evidence_dir.join(format!("{evidence_id}.assets"));
+        if let Err(error) = remove_path_if_present(&assets_dir).await {
+            cleanup_warnings.push(format!(
+                "Evidence {evidence_id}: failed to remove derived assets: {error}"
+            ));
+        }
         if let Err(error) = remove_path_if_present(&extraction_dir).await {
             cleanup_warnings.push(format!(
                 "Evidence {evidence_id}: failed to remove '{}': {error}",
@@ -278,6 +299,12 @@ async fn delete_main_evidence_records(
             .execute(&mut *transaction)
             .await
             .map_err(|error| format!("Failed to delete partitions: {error}"))?;
+        // Tag assignments and comments cascade from annotated_items.
+        sqlx::query("DELETE FROM annotated_items WHERE evidence_id = ?")
+            .bind(evidence_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| format!("Failed to delete tags and comments: {error}"))?;
         let result = sqlx::query("DELETE FROM evidence WHERE id = ?")
             .bind(evidence_id)
             .execute(&mut *transaction)
@@ -324,10 +351,12 @@ mod tests {
             "CREATE TABLE partitions (id INTEGER PRIMARY KEY, evidence_id INTEGER NOT NULL)",
             "CREATE TABLE evidence_preprocessing_metadata (id INTEGER PRIMARY KEY, evidence_id INTEGER NOT NULL)",
             "CREATE TABLE evidence_images (id INTEGER PRIMARY KEY, evidence_id INTEGER NOT NULL)",
+            "CREATE TABLE annotated_items (id INTEGER PRIMARY KEY, evidence_id INTEGER NOT NULL)",
             "INSERT INTO evidence (id) VALUES (7)",
             "INSERT INTO partitions (id, evidence_id) VALUES (1, 7)",
             "INSERT INTO evidence_preprocessing_metadata (id, evidence_id) VALUES (1, 7)",
             "INSERT INTO evidence_images (id, evidence_id) VALUES (1, 7)",
+            "INSERT INTO annotated_items (id, evidence_id) VALUES (1, 7)",
         ] {
             sqlx::query(statement)
                 .execute(&pool)
@@ -345,6 +374,7 @@ mod tests {
             "partitions",
             "evidence_preprocessing_metadata",
             "evidence_images",
+            "annotated_items",
         ] {
             let query = format!("SELECT COUNT(*) FROM {table}");
             let count: i64 = sqlx::query_scalar(&query)

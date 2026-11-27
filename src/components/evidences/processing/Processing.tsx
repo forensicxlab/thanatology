@@ -1,3 +1,5 @@
+import EncryptedImageGate from "../EncryptedImageGate";
+import RecoveryPanel from "../RecoveryPanel";
 import Box from "@mui/material/Box";
 import React, { useState, useEffect } from "react";
 import CircularProgress from "@mui/material/CircularProgress";
@@ -49,12 +51,18 @@ const Processing: React.FC = () => {
             <EvidenceDetails evidence={evidence} />
           )}
           {evidence && evidence.type === "Folder" ? (
-            <FolderProcessing evidence={evidence} setEvidence={setEvidence} />
+            <>
+              <RecoveryPanel evidenceId={evidence.id} offerAfterProcessing />
+              <FolderProcessing evidence={evidence} setEvidence={setEvidence} />
+            </>
           ) : evidence && (
-            <DiskImageProcessing
-              evidence={evidence}
-              setEvidence={setEvidence}
-            />
+            <EncryptedImageGate evidenceId={evidence.id} sourceKey={evidence.path}>
+              <RecoveryPanel evidenceId={evidence.id} offerAfterProcessing />
+              <DiskImageProcessing
+                evidence={evidence}
+                setEvidence={setEvidence}
+              />
+            </EncryptedImageGate>
           )}
         </Box>
       )}
