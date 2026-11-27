@@ -24,6 +24,9 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: thanatology
     strategy:
       fail-fast: false
       matrix:
@@ -47,12 +50,33 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v6
+        with:
+          path: thanatology
+
+      - name: Read pinned Exhume revision
+        id: sources
+        run: node -e "const fs=require('node:fs');const c=JSON.parse(fs.readFileSync('release-sources.json'));fs.appendFileSync(process.env.GITHUB_OUTPUT,'revision='+c.exhumeRevision+'\n');"
+
+      - name: Preserve native source bytes
+        run: git config --global core.autocrlf false
+
+      - name: Check out Exhume sources
+        uses: actions/checkout@v6
+        with:
+          repository: forensicxlab/exhume
+          ref: ${{ steps.sources.outputs.revision }}
+          path: exhume
+          submodules: recursive
+
+      - name: Verify release sources
+        run: node scripts/verify-release-sources.mjs --release
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: thanatology/package-lock.json
 
       - name: Verify MUI X license key
         env:
@@ -67,7 +91,7 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri -> target
+          workspaces: thanatology/src-tauri -> target
           key: ${{ matrix.target }}
 
       - name: Install Linux build dependencies
@@ -76,6 +100,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes \
             build-essential \
+            cmake \
+            clang \
+            nasm \
             file \
             libayatana-appindicator3-dev \
             libssl-dev \
@@ -88,8 +115,35 @@ jobs:
             pkg-config \
             xdg-utils
 
+      - name: Install macOS build prerequisites
+        if: runner.os == 'macOS'
+        run: brew install cmake nasm pkg-config libusb
+
+      - name: Install Windows build prerequisites
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "NASM installation failed" }
+            "$env:ProgramFiles\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          if (-not (Get-Command perl -ErrorAction SilentlyContinue)) {
+            choco install strawberryperl --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Perl installation failed" }
+            "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
       - name: Install frontend dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Validate candidate
+        run: |
+          cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path src-tauri/Cargo.toml --locked
+          npm test
+          npm run build
 
       - name: Verify LeechCore resources
         run: node scripts/verify-leechcore-resources.mjs ${{ matrix.target }}
@@ -100,14 +154,6 @@ jobs:
           TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: node scripts/prepare-updater-build.mjs
-
-      - name: Ad-hoc sign nested macOS libraries
-        if: runner.os == 'macOS'
-        run: |
-          codesign --force --sign - --timestamp=none src-tauri/resources/leechcore/aarch64-apple-darwin/leechcore_ft601_driver_macos.dylib
-          codesign --force --sign - --timestamp=none src-tauri/resources/leechcore/aarch64-apple-darwin/libftd3xx.dylib
-          codesign --verify --strict src-tauri/resources/leechcore/aarch64-apple-darwin/leechcore_ft601_driver_macos.dylib
-          codesign --verify --strict src-tauri/resources/leechcore/aarch64-apple-darwin/libftd3xx.dylib
 
       - name: Validate optional macOS signing configuration
         if: runner.os == 'macOS'
@@ -141,19 +187,26 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          args: --verbose --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config src-tauri/tauri.updater.conf.json --ci -- --locked
+          projectPath: thanatology
+          args: --verbose --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} ${{ runner.os == 'Windows' && '--features sqlcipher-vendored-openssl' || '' }} --config src-tauri/tauri.updater.conf.json --ci -- --locked
+
+      - name: Verify macOS bundle signing
+        if: runner.os == 'macOS'
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY || '-' }}
+        run: node scripts/verify-macos-bundle.mjs src-tauri/target/${{ matrix.target }}/release/bundle/macos/thanatology.app
 
       - name: Upload desktop bundles
         uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.artifact }}
           path: |
-            src-tauri/target/${{ matrix.target }}/release/bundle/**/*.dmg
-            src-tauri/target/${{ matrix.target }}/release/bundle/**/*.app.tar.gz
-            src-tauri/target/${{ matrix.target }}/release/bundle/**/*.exe
-            src-tauri/target/${{ matrix.target }}/release/bundle/**/*.AppImage
-            src-tauri/target/${{ matrix.target }}/release/bundle/**/*.deb
-            src-tauri/target/${{ matrix.target }}/release/bundle/**/*.sig
+            thanatology/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.dmg
+            thanatology/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.app.tar.gz
+            thanatology/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.exe
+            thanatology/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.AppImage
+            thanatology/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.deb
+            thanatology/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.sig
           if-no-files-found: error
           compression-level: 0
 
