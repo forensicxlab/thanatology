@@ -176,7 +176,22 @@ jobs:
           }
           NODE
 
+      # Tauri imports a certificate when both APPLE_CERTIFICATE variables exist,
+      # even if their values are empty. Keep them absent for ad-hoc signing.
+      - name: Build ad-hoc macOS bundles
+        if: runner.os == 'macOS' && vars.APPLE_SIGNING_IDENTITY == ''
+        uses: tauri-apps/tauri-action@v0.6.2
+        env:
+          APPLE_SIGNING_IDENTITY: '-'
+          VITE_MUI_X_LICENSE_KEY: ${{ secrets.MUI_X_LICENSE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: thanatology
+          args: --verbose --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config src-tauri/tauri.updater.conf.json --ci -- --locked
+
       - name: Build desktop bundles
+        if: runner.os != 'macOS' || vars.APPLE_SIGNING_IDENTITY != ''
         id: build
         uses: tauri-apps/tauri-action@v0.6.2
         env:
